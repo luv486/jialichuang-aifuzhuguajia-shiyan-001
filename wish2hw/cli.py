@@ -299,7 +299,18 @@ def main(argv: list[str] | None = None) -> int:
             if artifacts.get("backend") == "lceda":
                 steps = ", ".join(artifacts.get("steps") or [])
                 print(f"EDA 工程：{artifacts.get('project_uuid')} · 原理图 {artifacts.get('schematic_uuid')}")
-                print(f"元件放置：{artifacts.get('placed_count')}/{artifacts.get('planned_count')} 成功（步骤 {steps}）")
+                if artifacts.get("kind") == "revision":
+                    replaced = artifacts.get("replaced")
+                    if replaced is None:  # mock：只规划，不真改图
+                        done = len(artifacts.get("changed_refs") or [])
+                        tail = "（mock 模拟规划）"
+                    else:
+                        done = sum(1 for r in replaced
+                                   if r.get("action") == "placed" and r.get("ok"))
+                        tail = f"（步骤 {steps}）"
+                    print(f"元件替换：{done} 处成功{tail}")
+                else:
+                    print(f"元件放置：{artifacts.get('placed_count')}/{artifacts.get('planned_count')} 成功（步骤 {steps}）")
                 lay = artifacts.get("layout") or {}
                 if lay.get("items"):
                     print(f"布局装箱：{artifacts.get('symbols_resolved')}/"

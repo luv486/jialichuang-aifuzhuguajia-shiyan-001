@@ -2083,20 +2083,39 @@ class LcedaBackend:
         out_dir.mkdir(parents=True, exist_ok=True)
         pc = result.get("pinCheck") or {}
         rp = result.get("repair") or {}
+        # 把计划摘要并进执行报告，单看一个文件就能还原"改了什么、波及哪些网络"
+        dev_by_ref = {d["ref"]: d for d in devices}
+        replaced = result.get("replaced") or []
+        for act in replaced:
+            if act.get("action") != "placed":
+                continue  # deleted 记录保留 JS 原样，不塞入新值造成误读
+            d = dev_by_ref.get(act.get("ref")) or {}
+            if not act.get("part_number") and d.get("pin"):
+                act["part_number"] = d["pin"]  # 多数电阻是"按料号命中"，不是按立创编号
+            if not act.get("lcsc") and d.get("lcsc"):
+                act["lcsc"] = d["lcsc"]
+            if not act.get("value") and d.get("value"):
+                act["value"] = d["value"]
         out = {
             "backend": "lceda",
             "kind": "revision",
             "verdict": revision.get("verdict"),
             "project_uuid": project_uuid,
+            "requirement_changes": revision.get("requirement_changes") or [],
+            "bom_changes": revision.get("bom_changes") or [],
+            "changed_refs": sub.get("changed_refs") or [],
+            "affected_nets": sub.get("affected_nets") or [],
+            "notes": revision.get("notes") or [],
             "steps": result.get("steps"),
-            "replaced": result.get("replaced") or [],
+            "replaced": replaced,
             "replace_errors": result.get("replaceErrors") or [],
             "replace_missed": result.get("replaceMissed") or [],
-            "local_pin_count": result.get("localPinCount"),
             "pin_check": pc,
             "repair": rp or None,
             "reuse_ratio": sub.get("reuse_ratio"),
             "persist": result.get("persist"),
+            "persist_note": ("改版路径不显式等待落盘；以重开工程后的 pin_check 为准"
+                             if result.get("persist") == "notApplicable" else None),
         }
         (out_dir / "revision_report.json").write_text(
             json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
