@@ -72,6 +72,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="引脚逃逸段长度（原理图单位，会向下取到 5 的倍数，默认 20）")
     ap.add_argument("--no-repair", action="store_true",
                     help="关闭自愈：引脚复核发现错接时不再自动删除重画（默认开启）")
+    ap.add_argument("--topology", choices=["buck", "boost", "linear"],
+                    help="模板认不出主芯片时，直接指定电源拓扑（降压/升压/线性），覆盖证据不足的情形")
+    ap.add_argument("--no-infer", action="store_true",
+                    help="关闭规则推断：模板里没有的型号直接拒绝，不再按引脚签名推断")
     ap.add_argument("--fault", metavar="REF.PIN=NET",
                     help="自测用：在某引脚上注入一个别的网络的符号，制造错接，用来自证自愈有效")
     ap.add_argument("--project", metavar="UUID",
@@ -131,7 +135,9 @@ def main(argv: list[str] | None = None) -> int:
             artifacts = backend.generate(spec, bom, out,
                                          route_mode=args.route_mode, stub=args.stub,
                                          repair=not args.no_repair,
-                                         fault=_parse_fault(args.fault))
+                                         fault=_parse_fault(args.fault),
+                                         infer=not args.no_infer,
+                                         topology=args.topology)
     except BackendError as exc:
         backend_note = str(exc)
 
@@ -247,6 +253,27 @@ def main(argv: list[str] | None = None) -> int:
                 for vv in (artifacts.get("voltage_unverified") or [])[:6]:
                     print(f"  ! 耐压未核实 {vv['ref']}（{vv.get('lcsc')} {vv.get('device')}）："
                           f"需 ≥{vv.get('need_v')}V，库里未标耐压")
+                # 规则推断：模板里没有这颗主芯片时，讲清楚"凭什么这么接、哪些脚没接"
+                irep = artifacts.get("infer_report") or []
+                if irep:
+                    print(f"规则推断：模板无此主芯片，按引脚功能签名 + 库拓扑字段推断，"
+                          f"生成 {artifacts.get('inferred_rules') or 0} 条规则")
+                    for row in irep[:4]:
+                        if row.get("note"):
+                            print(f"  · {row.get('evidence')}")
+                        elif row.get("role"):
+                            strength = "结构证据" if row.get("strong") else "弱证据，请核对"
+                            print(f"  {row.get('ref')} → {row['role']}（依据：{row.get('evidence')}）"
+                                  f" {strength}")
+                        else:
+                            print(f"  {row.get('ref')} → 认不出拓扑（{row.get('evidence')}）")
+                    for o in (artifacts.get("infer_orphans") or [])[:6]:
+                        print(f"  - 孤儿件 {o.get('ref')}：{o.get('reason')}，"
+                              f"建议从 BOM 移除或改用途（否则 DRC 会报这些脚悬空）")
+                    for g in (artifacts.get("infer_gaps") or [])[:8]:
+                        print(f"  - {g}")
+                if artifacts.get("infer_error"):
+                    print(f"  ! 推断过程出错：{artifacts['infer_error']}")
                 if artifacts.get("wire_count") is not None:
                     if artifacts.get("route_mode") == "own":
                         rp = artifacts.get("route_plan") or {}

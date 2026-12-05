@@ -32,6 +32,7 @@ RECOMMENDED_VERSION = (4, 1, 118)
 # 自研布线器源码：纯函数，同时被 node 单测（tests/test_router.mjs）和 EDA 模板内联复用。
 # 保持单文件，避免两份实现漂移。
 _ROUTER_JS = (Path(__file__).with_name("router.js")).read_text(encoding="utf-8")
+_INFER_JS = (Path(__file__).with_name("rules_infer.js")).read_text(encoding="utf-8")
 
 # ---------------------------------------------------------------------------
 # 复核 + 自愈（生成链路与"修已有工程"链路共用同一份实现）
@@ -559,6 +560,9 @@ const peelVal = (r) => (r && typeof r === 'object' && 'value' in r && 'ok' in r)
 // === 自研布线器（源码见 wish2hw/router.js，与 node 单测共用同一份实现）===
 %ROUTER%
 
+// === 规则推断层（模板认不出的主芯片，按引脚签名 + 库拓扑字段推断）===
+%INFER%
+
 // === 复核 + 自愈（与"修已有工程"链路共用同一份实现）===
 %REPAIR%
 
@@ -855,6 +859,8 @@ try {
     const h = fb ? (fb.maxY - fb.minY) : 100;
     pending.push({
       d, res,
+      // 推断层要用真实引脚名判功能（SW/FB/BST/GND…），几何这边顺手带出来
+      pins: (geo && Array.isArray(geo.pins)) ? geo.pins : [],
       w, h,
       minX: fb ? fb.minX : -w / 2,
       minY: fb ? fb.minY : -h / 2,
@@ -865,6 +871,51 @@ try {
   }
   out.symbolsResolved = pending.filter((p) => p.hasGeo).length;
   out.symbolsTotal = pending.length;
+
+  // === 规则推断（模板认不出主芯片时）===
+  // 放在放置元件之前：推断不出来就直接停下，不留一个"元件放好但一条线没有"的工程。
+  // 证据 = 真实引脚名（getGeometry().pins）+ 立创库拓扑字段（Function/Topology/Description）。
+  if (CFG.infer && CFG.infer.enabled && !((CFG.netRules || []).length)) {
+    out.stage = 'inferRules';
+    const metas = [];
+    for (const it of pending) {
+      const op = (it.res.dev && it.res.dev.otherProperty) || {};
+      metas.push({
+        ref: String(it.d.ref || ''),
+        part: String(it.d.part || ''),
+        desc: String(op['Description'] || ''),
+        function: String(op['Function'] || ''),
+        topology: String(op['Topology'] || ''),
+        partName: String(op['LCSC Part Name'] || ''),
+        name: String((it.res.dev && it.res.dev.name) || ''),
+        pins: (it.pins || []).map((q) => ({
+          pinNumber: String(q.pinNumber), pinName: String(q.pinName || ''),
+        })),
+      });
+    }
+    let ir = null;
+    try {
+      ir = WISH2HW_INFER.infer(metas, { topology: (CFG.infer && CFG.infer.topology) || null });
+    } catch (e) { out.inferErr = errStr(e); }
+    if (!ir) {
+      out.error = '规则推断过程抛错：' + (out.inferErr || '未知');
+      return out;
+    }
+    out.inferReport = ir.decisions || [];
+    out.inferOrphans = ir.orphans || [];
+    out.inferGaps = (ir.gaps || []).slice(0, 30);
+    out.inferredRules = (ir.rules || []).length;
+    if (!ir.ok) {
+      // 不猜：把"缺什么证据"讲清楚，交给用户 --topology 或换回模板型号
+      // 提示语本身已经讲了怎么处理，这里不再叠一句重复的
+      out.error = '规则推断失败（未放置任何元件）：' + (ir.gaps || []).join('；');
+      out.stage = 'inferRules';
+      return out;
+    }
+    // 覆盖式写入：后面 injectNetlist 读的就是 CFG.netRules
+    CFG.netRules = ir.rules;
+    out.steps.push('inferRules');
+  }
 
   // === 阶段 2：按真实尺寸装箱 ===
   // 行内水平排布、同一行元件的外框垂直居中对齐、行高取该行最高者。
@@ -1395,7 +1446,9 @@ try {
         passed: tally.fatalError === 0 && tally.error === 0,
         total: list.length, tally, levels, rules, items,
         auto_fix: 'none',
-        auto_fix_reason: 'headless 下没有可用的改图接口：modify 空转、remove 静默失败，硬改会弄坏工程，所以只判读',
+        // 改图走「删了重画」：delete 可用（modify 空转），修复由 repair 阶段按网络重建，
+        // 这里只是 DRC 自身的复核结果，不做自动改图
+        auto_fix_reason: 'DRC 只判读；错接由 repair 阶段按网络删除后重建（--no-repair 可关）',
       };
       out.drcRaw = list.slice(0, 20);
     } else {
@@ -1741,10 +1794,13 @@ class LcedaBackend:
         """
         parts = sorted({str(b.get("part") or b.get("value") or "").strip()
                         for b in bom if (b.get("part") or b.get("value"))})
-        chips = [p for p in parts if any(
-            k in p.upper() for k in ("MP", "TPS", "SY", "LM", "AMS", "MT", "RT", "XL", "AP"))]
+        # 必须按"型号开头"判，不能用子串：substring 匹配会让 CAP 100nF 因为含 "AP" 被当成电源芯片
+        chips = [p for p in parts
+                 if re.match(r"^(MP|TPS|SY|LM|AMS|MT|RT|XL|AP|SGM|JW)\d", p.upper())]
         lines = [
             "无法生成接线规则：没有一颗器件能匹配到内置的电源拓扑模板。",
+            "（默认会先试一次「规则推断」：按引脚功能签名 + 立创库拓扑字段判断；"
+            "看到这段说明是推断也失败了，或你加了 --no-infer）",
             f"这块板的器件：{'、'.join(parts[:8])}" + ("…" if len(parts) > 8 else ""),
         ]
         if chips:
@@ -1752,8 +1808,9 @@ class LcedaBackend:
         lines.append("已内置模板：" + "；".join(f"{k}（{v}）" for k, v in cls._known_templates()))
         lines.append("三条可选的路：")
         lines.append("  1) 换回模板内的型号（参数、封装、引脚名都已真机验证过，最稳）")
-        lines.append("  2) 为该型号补一段引脚映射：wish2hw/backends.py 的 _net_rules() 里按拓扑加一个 if 块，"
-                     "引脚名照器件库里的真实名字写（不同库符号同名芯片也可能写成 IN/VIN、RST/RESET）")
+        lines.append("  2) 给推断层一个拓扑：--topology buck|boost|linear（引脚签名认得出、只是分不清升压降压时有用），"
+                     "或为该型号补一段引脚映射：_net_rules() 里按拓扑加一个 if 块，"
+                     "引脚名照器件库里的真实名字写（同名芯片不同符号也可能写成 IN/VIN、RST/RESET）")
         lines.append("  3) 先看选型与参数对不对：加 --backend mock，它会跑完整流水线但不碰原理图")
         return "\n".join(lines)
 
@@ -1825,8 +1882,13 @@ class LcedaBackend:
 
     def generate(self, spec: DesignSpec, bom: list[dict[str, Any]], out_dir: Path,
                  route_mode: str = "own", stub: int = 20,
-                 repair: bool = True, fault: dict[str, Any] | None = None) -> dict[str, Any]:
-        """route_mode: 'own' 走自研网格对齐布线；'auto' 退回 EDA autoRouting（仅对照实验用）。"""
+                 repair: bool = True, fault: dict[str, Any] | None = None,
+                 infer: bool = True, topology: str | None = None) -> dict[str, Any]:
+        """route_mode: 'own' 走自研网格对齐布线；'auto' 退回 EDA autoRouting（仅对照实验用）。
+
+        infer/topology: 模板认不出主芯片时，按「引脚功能签名 + 库拓扑字段」推断接线。
+        证据不足时不会猜——在 EDA 侧放置元件之前就停下并说明缺什么。
+        """
         ok, msg = self.available()
         if not ok:
             raise BackendError(msg)
@@ -1837,9 +1899,11 @@ class LcedaBackend:
         import_stub = int(stub) - int(stub) % 5 or 20
 
         net_rules = self._net_rules(bom)
-        if not net_rules:
+        # 模板为空时不再直接拒绝：交给 EDA 侧的推断层试一次（那时才拿得到真实引脚名）。
+        # 关掉推断（--no-infer）则立刻拒绝，避免白开一次 EDA。
+        if not net_rules and not infer:
             raise BackendError(self._rules_diagnosis(bom))
-        unwired = self._unwired_refs(bom, net_rules)
+        unwired = self._unwired_refs(bom, net_rules) if net_rules else []
 
         stamp = time.strftime("%Y%m%d_%H%M%S")
         friendly = f"wish2hw_{stamp}"
@@ -1875,6 +1939,9 @@ class LcedaBackend:
             # 再读回每个引脚的绝对坐标，由 wish2hw/router.js 算正交折线并逐网络写回。
             # routeMode='auto' 时退回 EDA 的 autoRouting（只用于对照实验）。
             "netRules": net_rules,
+            # 推断层：模板规则为空时启用。topology 用来覆盖"证据不足"的情形（buck|boost|linear）
+            "infer": {"enabled": bool(infer), "topology": topology or None,
+                      "templateRules": len(net_rules)},
             "routeMode": route_mode,
             # 自愈开关：引脚复核发现错接后，删掉污染源并重画（--no-repair 可关）
             "repair": bool(repair),
@@ -1900,6 +1967,7 @@ class LcedaBackend:
         code = (_JS_TEMPLATE
                 .replace("%CONFIG%", json.dumps(cfg, ensure_ascii=False))
                 .replace("%ROUTER%", _ROUTER_JS)
+                .replace("%INFER%", _INFER_JS)
                 .replace("%REPAIR%", _REPAIR_JS))
 
         sid = self.open_session(headless=True)
@@ -1980,6 +2048,12 @@ class LcedaBackend:
             "route_add_err": result.get("routeAddErr") or [],
             "repair": result.get("repair"),
             "fault_injected": result.get("faultInjected"),
+            # 规则推断（模板认不出主芯片时才有内容）
+            "inferred_rules": result.get("inferredRules"),
+            "infer_report": result.get("inferReport") or [],
+            "infer_orphans": result.get("inferOrphans") or [],
+            "infer_gaps": result.get("inferGaps") or [],
+            "infer_error": result.get("inferErr"),
             "pin_check": result.get("pinCheck"),
             "pin_check_error": result.get("pinCheckErr"),
             "pin_nets": result.get("pinNets") or {},
