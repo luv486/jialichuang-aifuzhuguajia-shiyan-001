@@ -1,0 +1,15 @@
+{
+  "id": "case01_555_breathing_led",
+  "name": "锂电池供电的 555 呼吸灯板（Type-C 充电）",
+  "wish": "请做一块锂电池供电的555呼吸灯板，要能Type-C充电，呼吸周期2秒",
+  "expect": {
+    "board_type": "timer_led",
+    "functions_contains": ["timer_555", "breathing_led"],
+    "input_voltage_v": 3.7,
+    "period_ms": 2000.0,
+    "verdict": "PASS",
+    "bom_values_contains": ["NE555", "TP4056", "TYPE-C-16P"],
+    "min_bom_items": 10
+  },
+  "notes": "官方练习题的等价场景：555 无稳态振荡 + 锂电充电 + Type-C 受电。"
+}
