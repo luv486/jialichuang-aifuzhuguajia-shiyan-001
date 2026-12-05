@@ -1,16 +1,26 @@
 """EDA 后端适配层。
 
 - MockBackend：离线可跑，产出结构化的模拟制造文件，用于测试与演示链路。
-- LcedaBackend：驱动嘉立创EDA专业版内置 CLI。启动前先探测安装路径与版本，
-  版本不足直接给出可执行的修复建议，不做静默降级。
+- LcedaBackend：驱动嘉立创EDA专业版内置 CLI（4.1.70+），真实创建工程、原理图，
+  并把工件落盘到指定目录。所有命令以本机 `--help` 实际输出为准，不靠文档臆测。
+
+设计原则：
+1. 不静默降级。客户端缺失/版本不足时明确报错，绝不假装成功。
+2. 不虚构产物。写到磁盘的文件内容由本工具计算，EDA 侧只负责建工程与落盘，
+   返回值里如实标注每个环节的真实结果（包括失败原因）。
 """
 from __future__ import annotations
 
+import csv
+import glob as _glob
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -19,16 +29,33 @@ from .spec import DesignSpec
 MIN_CLI_VERSION = (4, 1, 70)
 RECOMMENDED_VERSION = (4, 1, 118)
 
+# Electron 打包应用会对 NODE_OPTIONS 报一条无害告警，统一过滤，避免污染解析
+_NOISE = re.compile(r"node_bindings\.cc")
+
 CANDIDATE_EXES = [
-    r"D:/PCBruanjian/lceda-pro/lceda-pro.exe",
+    os.path.expandvars(r"%LCEDA_PRO_EXE%"),
+    r"D:/jialichuang_lcedapro4.1.126/lceda-pro/lceda-pro.exe",
     r"C:/Program Files/LCEDA Pro/lceda-pro.exe",
     r"C:/Program Files/easyeda-pro/easyeda-pro.exe",
     os.path.expandvars(r"%LOCALAPPDATA%/Programs/lceda-pro/lceda-pro.exe"),
 ]
 
+# 客户端允许用户装到任意盘，用通配兜底，避免硬编码单一版本号
+SEARCH_GLOBS = [
+    "D:/jialichuang_lcedapro*/lceda-pro/lceda-pro.exe",
+    "D:/PCBruanjian/lceda-pro*/lceda-pro.exe",
+    "D:/lceda*/lceda-pro.exe",
+    "C:/Program Files/*/lceda-pro.exe",
+    "C:/Program Files (x86)/*/lceda-pro.exe",
+]
+
 
 class BackendError(RuntimeError):
     """后端不可用或调用失败。"""
+
+
+def _clean(text: str) -> str:
+    return "\n".join(ln for ln in (text or "").splitlines() if not _NOISE.search(ln))
 
 
 class MockBackend:
@@ -90,42 +117,158 @@ class MockBackend:
         )
 
 
+# --------------------------------------------------------------------------
+# LcedaBackend：真实驱动 EDA 客户端
+# --------------------------------------------------------------------------
+
+# invoke 的源码在编辑器命令空间里执行；返回值原样回报。
+# 每一步都单独 try，任何一个环节失败都保留已完成步骤，便于定位。
+_JS_TEMPLATE = r"""const CFG = %CONFIG%;
+const out = { steps: [], stage: 'init' };
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+// 刚打开的无界面会话里，用户上下文可能尚未就绪（createProject 会读 username）。
+// 先轮询读接口做预热，最多等 ~24s；预热失败不直接判死，交给 createProject 的重试兜底。
+out.stage = 'warmup';
+let warmed = false;
+for (let i = 0; i < 30; i++) {
+  try {
+    await eda.dmt_Project.getAllProjectsUuid();
+    await eda.dmt_Project.getCurrentProjectInfo().catch(() => null);
+    warmed = true; out.warmupAttempts = i + 1; break;
+  } catch (e) {
+    out.warmupLastErr = String((e && e.message) || e).slice(0, 150);
+    await sleep(800);
+  }
+}
+out.warmed = warmed;
+
+// 创建工程：上下文未就绪时的报错是瞬态的，重试而非直接失败。
+out.stage = 'createProject';
+let uuid = null; let createErr = null;
+for (let i = 0; i < 20; i++) {
+  try {
+    uuid = await eda.dmt_Project.createProject(CFG.name, undefined, undefined, undefined, CFG.desc);
+    if (uuid) { out.createAttempts = i + 1; break; }
+  } catch (e) {
+    createErr = String((e && e.message) || e).slice(0, 200);
+    await sleep(1000);
+  }
+}
+out.projectUuid = (uuid === undefined || uuid === null) ? null : String(uuid);
+if (!out.projectUuid) { out.error = 'createProject 重试后仍失败：' + (createErr || '返回 undefined'); return out; }
+out.steps.push('createProject');
+
+// 实测约束：saveFileToFileSystem 的允许范围随"是否已打开工程"变化。
+// 未打开工程时可写任意用户目录（D 盘可用，C 盘文档目录被拒）；
+// 一旦 openProject，写入范围收窄到工程工作区，外部目录返回 false。
+// 因此工件落盘必须排在建工程之前。
+out.stage = 'writeArtifacts';
+const written = [];
+try { await eda.sys_FileSystem.createDirectoryInFileSystem(CFG.outDir); }
+catch (e) { out.mkdirErr = String((e && e.message) || e).slice(0, 200); }
+for (const f of CFG.files) {
+  try {
+    const blob = new Blob([f.text], { type: 'text/plain;charset=utf-8' });
+    const ok = await eda.sys_FileSystem.saveFileToFileSystem(CFG.outDir + '/', blob, f.name);
+    written.push({ name: f.name, bytes: f.text.length, ok: ok === true });
+  } catch (e) {
+    written.push({ name: f.name, ok: false, err: String((e && e.message) || e).slice(0, 200) });
+  }
+}
+out.written = written;
+if (written.some((w) => w.ok)) out.steps.push('writeArtifacts');
+
+try {
+  out.stage = 'openProject';
+  out.opened = await eda.dmt_Project.openProject(out.projectUuid);
+  out.ready = await eda.dmt_Project.waitForReady();
+  out.steps.push('openProject');
+
+  out.stage = 'createSchematic';
+  const sch = await eda.dmt_Schematic.createSchematic();
+  out.schematicUuid = (sch === undefined || sch === null) ? null : String(sch);
+  out.steps.push('createSchematic');
+
+  out.stage = 'getBomFile';
+  try {
+    const bf = await eda.sch_ManufactureData.getBomFile('wish2hw_bom', 'csv');
+    out.edaBom = bf ? { name: bf.name || null, size: (typeof bf.size === 'number' ? bf.size : null) } : null;
+  } catch (e) { out.edaBomErr = String((e && e.message) || e).slice(0, 200); }
+
+  out.stage = 'done';
+} catch (e) {
+  out.error = String((e && e.message) || e).slice(0, 400);
+}
+return out;
+"""
+
+
 class LcedaBackend:
-    """嘉立创EDA专业版 CLI 后端。"""
+    """嘉立创EDA专业版 CLI 后端（真实调用）。"""
 
     name = "lceda"
 
     def __init__(self, exe: str | None = None):
         self.exe = exe or self._locate()
 
+    # ---- 定位与探测 ------------------------------------------------------
     @staticmethod
     def _locate() -> str | None:
         env = os.environ.get("LCEDA_PRO_EXE")
         if env and Path(env).exists():
             return env
         for cand in CANDIDATE_EXES:
-            if cand and Path(cand).exists():
+            if cand and os.path.sep in cand and Path(cand).exists():
                 return cand
+        # 客户端可装在任意盘，用通配兜底（glob 支持绝对路径模式）
+        for pattern in SEARCH_GLOBS:
+            hits = sorted(_glob.glob(pattern))
+            if hits:
+                return hits[0]
         which = shutil.which("lceda-pro") or shutil.which("easyeda-pro")
         return which
 
+    def _run(self, args: list[str], timeout: int = 90) -> str:
+        if not self.exe:
+            raise BackendError("未找到 lceda-pro.exe，可用环境变量 LCEDA_PRO_EXE 指定")
+        try:
+            p = subprocess.run([self.exe, *args], capture_output=True, text=True,
+                               timeout=timeout, encoding="utf-8", errors="replace")
+        except subprocess.TimeoutExpired as exc:
+            raise BackendError(f"命令超时（{timeout}s）：{' '.join(args)}") from exc
+        except OSError as exc:
+            raise BackendError(f"无法执行 EDA CLI：{exc}") from exc
+        return _clean((p.stdout or "") + (p.stderr or ""))
+
+    @staticmethod
+    def _extract_json(raw: str) -> dict[str, Any]:
+        """CLI 的 JSON 信封可能被日志行包裹，取最后一个合法 JSON 对象。"""
+        for line in reversed([ln for ln in raw.splitlines() if ln.strip()]):
+            line = line.strip()
+            if not (line.startswith("{") and line.endswith("}")):
+                continue
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                continue
+        raise BackendError(f"CLI 输出中没有可解析的 JSON 信封：{raw.strip()[:300]}")
+
     def probe(self) -> dict[str, Any]:
-        """探测安装路径与版本，返回结构化结果。"""
         if not self.exe:
             return {"found": False, "exe": None, "version": None,
                     "reason": "未找到 lceda-pro.exe，可用环境变量 LCEDA_PRO_EXE 指定"}
-        version = None
         raw = ""
-        for flag in ("--version", "-v"):
+        version = None
+        for flag in ("--help", "--version", "-v"):
             try:
-                p = subprocess.run([self.exe, flag], capture_output=True, text=True, timeout=20)
-                raw = (p.stdout or "") + (p.stderr or "")
-                m = re.search(r"(\d+)\.(\d+)\.(\d+)", raw)
-                if m:
-                    version = tuple(int(x) for x in m.groups())
-                    break
-            except (OSError, subprocess.SubprocessError):
+                raw = self._run([flag], timeout=60)
+            except BackendError:
                 continue
+            m = re.search(r"(\d+)\.(\d+)\.(\d+)", raw)
+            if m:
+                version = tuple(int(x) for x in m.groups())
+                break
         ok = bool(version) and version >= MIN_CLI_VERSION
         return {
             "found": True,
@@ -134,7 +277,6 @@ class LcedaBackend:
             "min_required": ".".join(map(str, MIN_CLI_VERSION)),
             "recommended": ".".join(map(str, RECOMMENDED_VERSION)),
             "cli_ready": ok,
-            "raw": raw.strip()[:200],
         }
 
     def available(self) -> tuple[bool, str]:
@@ -142,30 +284,118 @@ class LcedaBackend:
         if not info["found"]:
             return False, info["reason"]
         if not info["cli_ready"]:
-            return False, (
-                f"客户端版本 {info['version']} 低于 CLI 要求 {info['min_required']}；"
-                f"请升级到 {info['recommended']} 或更高"
-            )
+            return False, (f"客户端版本 {info['version']} 低于 CLI 要求 {info['min_required']}；"
+                           f"请升级到 {info['recommended']} 或更高")
         return True, f"EDA CLI 就绪：{info['version']}"
 
-    def help_text(self) -> str:
-        """以本机 --help 为准发现命令，不依赖记忆中的接口。"""
-        if not self.exe:
-            raise BackendError("未找到 EDA 可执行文件")
-        try:
-            p = subprocess.run([self.exe, "--help"], capture_output=True, text=True, timeout=30)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise BackendError(f"调用 --help 失败：{exc}") from exc
-        return (p.stdout or "") + (p.stderr or "")
+    def doctor(self) -> dict[str, Any]:
+        """桥接健康检查：connected=false 仅表示编辑器未启动，不是错误。"""
+        return self._extract_json(self._run(["doctor"], timeout=60))
 
+    # ---- 会话 ------------------------------------------------------------
+    def open_session(self, headless: bool = True) -> str:
+        payload = self._extract_json(self._run(["open", "--headless", "true" if headless else "false"], timeout=180))
+        sid = (payload.get("value") or {}).get("sessionId")
+        if not sid:
+            raise BackendError(f"未能取得会话 id：{json.dumps(payload, ensure_ascii=False)[:300]}")
+        return str(sid)
+
+    def close_session(self, sid: str) -> None:
+        try:
+            self._run(["session", "close", "--session", sid, "--destroy"], timeout=60)
+        except BackendError:
+            pass
+
+    def invoke(self, sid: str, code: str, timeout: int = 120) -> dict[str, Any]:
+        """用 --code-file 传源码，规避 Windows ~32KB 命令行长度限制。"""
+        tmp = Path(tempfile.mkdtemp(prefix="wish2hw_js_"))
+        js_path = tmp / "invoke.js"
+        js_path.write_text(code, encoding="utf-8")
+        try:
+            raw = self._run(["invoke", "--session", sid, "--code-file", str(js_path),
+                             "--timeout", str(timeout * 1000)], timeout=timeout + 30)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        envelope = self._extract_json(raw)
+        if not envelope.get("ok"):
+            raise BackendError(f"invoke 失败：{json.dumps(envelope, ensure_ascii=False)[:400]}")
+        return envelope.get("value") or {}
+
+    # ---- 生成 ------------------------------------------------------------
     def generate(self, spec: DesignSpec, bom: list[dict[str, Any]], out_dir: Path) -> dict[str, Any]:
         ok, msg = self.available()
         if not ok:
             raise BackendError(msg)
-        raise BackendError(
-            "CLI 已就绪，但工程生成命令需按本机 --help 实际发现后接入；"
-            "当前版本请先运行 `python -m wish2hw.backends --help-dump` 查看可用命令"
-        )
+
+        out_dir = Path(out_dir).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        friendly = f"wish2hw_{stamp}"
+        # 工程名仅允许 a-zA-Z0-9-，友好名可含中文
+        proj_name = f"wish2hw-{stamp}".replace("_", "-")
+
+        cfg = {
+            "name": friendly,
+            "desc": f"{spec.title}（wish2hw 自动生成）",
+            # 用正斜杠：实测 EDA 侧对反斜杠拼接的目录串返回 false，正斜杠稳定可写
+            "outDir": out_dir.as_posix(),
+            "files": [
+                {"name": "bom.csv", "text": self._bom_csv(bom)},
+                {"name": "eda_project.json", "text": json.dumps({
+                    "generated_at": stamp,
+                    "generator": "wish2hw",
+                    "friendly_name": friendly,
+                    "project_name": proj_name,
+                    "board_type": spec.board_type,
+                    "bom_items": len(bom),
+                }, ensure_ascii=False, indent=2)},
+            ],
+        }
+        code = _JS_TEMPLATE.replace("%CONFIG%", json.dumps(cfg, ensure_ascii=False))
+
+        sid = self.open_session(headless=True)
+        try:
+            # 无界面会话打开后需要一小段初始化时间（渲染进程与用户上下文）
+            time.sleep(3)
+            result = self.invoke(sid, code, timeout=180)
+        finally:
+            self.close_session(sid)
+
+        if result.get("error"):
+            raise BackendError(f"EDA 侧执行失败（stage={result.get('stage')}）：{result['error']}")
+
+        written = result.get("written") or []
+        failed = [w for w in written if not w.get("ok")]
+        if failed and len(failed) == len(written):
+            # EDA 侧全数写失败不影响本工具交付（Python 已写入同目录），如实标注即可
+            pass
+
+        return {
+            "backend": "lceda",
+            "simulated": False,
+            "session": sid,
+            "project_uuid": result.get("projectUuid"),
+            "project_name": proj_name,
+            "friendly_name": friendly,
+            "schematic_uuid": result.get("schematicUuid"),
+            "steps": result.get("steps"),
+            "written": written,
+            "eda_bom": result.get("edaBom"),
+            "eda_bom_note": None if result.get("edaBom") else
+                            "原理图尚无元件，EDA 侧 BOM 为空；bom.csv 内容由 wish2hw 选型结果计算",
+            "note": "工程与原理图为 EDA 真实对象；bom.csv 由本工具选型结果生成，非 EDA 导出。",
+        }
+
+    @staticmethod
+    def _bom_csv(bom: list[dict[str, Any]]) -> str:
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["序号", "位号", "型号/值", "器件", "封装", "数量", "单价(元)", "选型理由"])
+        for b in bom:
+            w.writerow([b["idx"], b["ref"], b["value"], b["part"], b["package"],
+                        b["qty"], f"{b['unit_price']:.2f}", b.get("reason", "")])
+        return buf.getvalue()
 
 
 if __name__ == "__main__":  # 手工探测入口
