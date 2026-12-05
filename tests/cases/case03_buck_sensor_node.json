@@ -1,0 +1,17 @@
+{
+  "id": "case03_buck_sensor_node",
+  "name": "12V 转 3.3V/500mA 带 OLED 与 I2C 温湿度传感器",
+  "wish": "12V输入，3.3V/500mA稳压输出，带OLED显示和I2C温湿度传感器",
+  "expect": {
+    "board_type": "buck",
+    "functions_contains": ["buck", "display_oled", "bus_i2c", "sensor_temp_humidity", "mcu"],
+    "input_voltage_v": 12.0,
+    "output_voltage_v": 3.3,
+    "output_current_a": 0.5,
+    "verdict": "PASS",
+    "bom_values_contains": ["MP1584EN", "SHT30", "SSD1306-0.96"],
+    "min_bom_items": 10,
+    "selected_non_ldo": true
+  },
+  "notes": "关键点：12V→3.3V 压差 8.7V，LDO 热耗 4.35W 不可接受，规则应自动改选开关降压。"
+}
