@@ -118,6 +118,20 @@ def main(argv: list[str] | None = None) -> int:
         "out_dir": str(out.resolve()),
     }
 
+    # 工程 UUID 只有跑完才知道，但它是"重开工程复核"的唯一入口——
+    # 落到 eda_project.json 里，下次可以直接用 audit 脚本重开这个工程逐脚核对网络。
+    if artifacts and artifacts.get("project_uuid"):
+        proj_json = out / "eda_project.json"
+        rec: dict = {}
+        if proj_json.exists():
+            try:
+                rec = json.loads(proj_json.read_text(encoding="utf-8"))
+            except Exception:
+                rec = {}
+        rec["project_uuid"] = artifacts["project_uuid"]
+        rec["schematic_uuid"] = artifacts.get("schematic_uuid")
+        proj_json.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
@@ -186,14 +200,38 @@ def main(argv: list[str] | None = None) -> int:
                         rp = artifacts.get("route_plan") or {}
                         print(f"自动接线：注入 {artifacts.get('net_rules_applied') or 0} 个引脚网络，"
                               f"自研布线器 {artifacts.get('routes_added') or 0}/"
-                              f"{artifacts.get('routes_planned') or rp.get('routed') or 0} 条折线写入成功"
+                              f"{artifacts.get('routes_planned') or rp.get('routed') or 0} 条短线写入成功"
                               f"（{rp.get('points') or 0} 个顶点，全部吸附 {rp.get('grid') or 5} 网格）")
+                        fadd = artifacts.get("flag_added") or []
+                        if fadd or artifacts.get("flags_planned"):
+                            gnd = sum(1 for f in fadd if f.get("kind") == "gnd")
+                            pwr = len(fadd) - gnd
+                            print(f"网络符号：{len(fadd)}/{artifacts.get('flags_planned') or 0} 个创建成功"
+                                  f"（地 {gnd} 个 / 电源 {pwr} 个），"
+                                  f"覆盖 {rp.get('flagNets') or 0} 个电源网络")
+                        ladd = artifacts.get("label_added") or []
+                        if ladd:
+                            uniq = sorted({l.get("net") for l in ladd if l.get("net")})
+                            print(f"网络标签：{len(ladd)} 个创建成功，命名 {len(uniq)} 个信号网络"
+                                  f"（{', '.join(uniq[:8])}）")
+                        for le in (artifacts.get("label_err") or [])[:4]:
+                            print(f"  ! 标签创建失败 {le}")
+                        if artifacts.get("route_label_only"):
+                            print(f"  - {artifacts['route_label_only']} 处引脚周边无空位，"
+                                  f"标签直接贴在引脚上（不画线）")
+                        for fe in (artifacts.get("flag_err") or [])[:4]:
+                            print(f"  ! 符号创建失败 {fe}")
+                        if rp.get("flagWarns"):
+                            print(f"  ! {rp['flagWarns']} 处符号位置需人工确认")
                         if rp.get("offGridPins"):
                             print(f"  ! {rp['offGridPins']} 个引脚不在网格上，未参与布线")
                         wog = artifacts.get("wires_off_grid")
                         if wog is not None:
-                            print(f"  几何复核：读回 {artifacts.get('wire_ids') or 0} 条导线，"
-                                  f"网格外顶点 {wog} 个" + ("（全部在网格上）" if wog == 0 else "（异常）"))
+                            anchors = artifacts.get("flag_anchors") or 0
+                            print(f"  几何复核：读回 {artifacts.get('wire_ids') or 0} 条导线"
+                                  + (f"（另有 {anchors} 条符号自带的零长锚点线，已排除）" if anchors else "")
+                                  + f"，网格外顶点 {wog} 个"
+                                  + ("（全部在网格上）" if wog == 0 else "（异常）"))
                         for sk in (rp.get("skipped") or [])[:6]:
                             print(f"  - 跳过 {sk}")
                         for ae in (artifacts.get("route_add_err") or [])[:4]:
@@ -203,10 +241,27 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         print(f"自动接线：{artifacts.get('net_rules_applied') or 0} 个引脚注入网络，"
                               f"EDA 自动布线生成 {artifacts['wire_count']} 条导线")
-                    want, got = artifacts.get("rule_nets") or [], artifacts.get("wire_nets") or []
+                    want = artifacts.get("rule_nets") or []
+                    # 电源网络现在用同名符号表示（可能一条导线都没有），也算覆盖；
+                    # 只看导线会把 GND/VOUT 误报成"缺网络"。
+                    got = set(artifacts.get("wire_nets") or []) | set(artifacts.get("flag_nets") or [])
                     missing = [n for n in want if n not in got]
-                    print(f"网络覆盖：{len(got)}/{len(want)} 个网络有导线"
+                    n_wire = len(set(artifacts.get("wire_nets") or []))
+                    n_flag = len(set(artifacts.get("flag_nets") or []) - set(artifacts.get("wire_nets") or []))
+                    print(f"网络覆盖：{len(got)}/{len(want)} 个网络已连通"
+                          f"（导线 {n_wire} 个 + 纯符号 {n_flag} 个）"
                           + (f"，缺 {', '.join(missing)}" if missing else "，全部连通"))
+                    pc = artifacts.get("pin_check") or {}
+                    if pc.get("total"):
+                        miss = pc.get("mismatched") or []
+                        ok_pins = pc.get("matched") or 0
+                        if ok_pins == pc["total"]:
+                            print(f"引脚复核：{ok_pins}/{pc['total']} 个引脚网络与设计一致")
+                        else:
+                            print(f"引脚复核：{ok_pins}/{pc['total']} 个引脚网络与设计一致，"
+                                  f"{len(miss)} 处不符")
+                            for m in miss[:6]:
+                                print(f"  ! {m}")
                     for miss in (artifacts.get("net_rules_missed") or [])[:6]:
                         print(f"  - 未接入 {miss}")
                     if artifacts.get("auto_route_error"):

@@ -446,7 +446,9 @@ try {
   // 上下各留 150 单位：原理图 Y 轴方向在 API 层是黑盒，两侧都留边就不怕算反。
   const PG = CFG.page || { w: 1169, h: 826 };
   const MARGIN_X = 70, MARGIN_TOP = 150, MARGIN_BOTTOM = 150;
-  const GAP_X = 70, GAP_Y = 60;
+  // GAP_X 是元件"含引脚外框"之间的净空：要同时放得下引脚的引出短线和网络标签文字
+  // （标签文字约 7px/字，压在引脚上会看不清），70 太挤，实测有 4 处只能把标签贴到引脚上。
+  const GAP_X = 110, GAP_Y = 60;
   const snapG = CFG.grid || 5;
   const snapTo = (v, g) => Math.round(v / g) * g;
   let curX = MARGIN_X, rowTop = MARGIN_TOP, rowH = 0;
@@ -522,7 +524,7 @@ try {
 
   // === 自动接线：注入网表 -> EDA 自动布线 ===
   // 实测链路（v4.1.126）：save + waitForAllDocsConsistent 让网表重算，
-  // 再 setNetlist('JLCEDA', json, 'Wire') 写入引脚网络归属，
+  // 再 setNetlist('JLCEDA', json, 'Ratline') 写入引脚网络归属（不生成导线！见下方注释），
   // 最后 sch_Document.autoRouting() 生成带避让折点的真实走线。
   // 注意：枚举要传值（'Wire'）而非成员名（'WIRE'）；getNetlist 读的是缓存，刷新前不含新放置的元件。
   out.stage = 'injectNetlist';
@@ -604,13 +606,23 @@ try {
       out.netRulesMissed = missed;
 
       if (applied) {
-        const st = await eda.sch_Netlist.setNetlist('JLCEDA', JSON.stringify(nlObj), 'Wire');
-        out.setNetlistOk = (st === true) || (st && st.ok !== false);
-        if (out.setNetlistOk) out.steps.push('injectNetlist');
+        // 这里**不能**调 setNetlist。实测（v4.1.126，三个模式各跑一次）：
+        //   setNetlist(..., 'Ratline') → 返回 true 但什么都不做：不写网络名、不画线
+        //   setNetlist(..., 'None')    → 同上
+        //   setNetlist(..., 'Wire')    → 真正写入网络名，同时**自己生成导线**把同网引脚连起来
+        // 也就是说：想写网络名就必然被迫接受 EDA 画的线，而那些线是它自己选的通道
+        // （端点常落在网格外），会和我们自研布线器的线并进同一个 WIRE 组、首尾拼接，
+        // 实测整板被短接成一个网络（所有引脚变成 GND 或 VIN）。
+        // 所以走另一条路：网络归属完全由我们画的导线（line + net）和网络符号命名，
+        // 不再导入网表。下面读网表只是为了拿到"引脚名 -> 引脚号"的映射。
+        out.netlistImportType = 'none';
+        out.setNetlistOk = null;
         await refreshDocs();
 
         const routeMode = CFG.routeMode || 'own';
         out.routeMode = routeMode;
+        // 布线计划要留到后面建网络标签时用（plan 是块级作用域）
+        let plan0 = null;
 
         if (routeMode === 'own') {
           // ---- 自研网格对齐布线 ----
@@ -648,26 +660,50 @@ try {
             grid: CFG.grid || 5, stub: CFG.stub || 20,
             page: CFG.page || { w: 1169, h: 826 },
           });
+          plan0 = plan;
           out.routePlan = {
             nets: plan.stats.nets, routed: plan.stats.routed,
             points: plan.stats.points, offGridPins: plan.stats.offGridPins,
             blockedSegs: plan.stats.blockedSegs,
+            flagNets: plan.stats.flagNets, flags: plan.stats.flags,
+            flagWarns: plan.stats.flagWarns,
             skipped: plan.skipped.slice(0, 24),
           };
 
-          // 一个网络一条折线、一次 add：同组内段段首尾相接才是可靠连通，
-          // 分多次 add 靠端点重合做 T 型连接时，端点落在段中部会被 DRC 判悬空。
+          // 一个网络一条折线：逐段 create、全部传同一个网络名。
+          // 实测（probe_chain.js）：同名且端点相接的多次 create **不会**产生多条线，
+          //   EDA 会把它们并进同一个 WIRE 组、拼成一条 6 端点折线，三次返回同一个 primitiveId，
+          //   网络名与随后 addNetLabel 挂的标签都保留。
+          // 反过来，一次性传整条扁平坐标串 [x1,y1,x2,y2,...] 只有**第一段**拿到网络名
+          //   （降压板实测 wires:4 nets:['COMP','FB','BST','COMP_RC']，SW 丢失），
+          //   所以这里必须按段循环，不能图省事传整串。
           const added = [];
           const addErr = [];
+          const labelOnly = [];
           for (const rt of plan.routes) {
+            // 周边一点空位都没有的引脚：不画线，标签直接贴在引脚上（照样能命名）
+            if (rt.noWire) { labelOnly.push(rt.net + ':' + (rt.label || []).join(',')); continue; }
             try {
-              const r2 = peelVal(await eda.sch_SourcePrimitiveWire.add(
-                Object.assign({}, base, { line: rt.points, net: rt.net })));
-              if (r2 && r2.ok !== false && (r2.primitiveId || r2.net)) {
-                added.push({ net: rt.net, primitiveId: r2.primitiveId || null,
-                             points: rt.points.length, pins: rt.pinCount });
-              } else {
-                addErr.push(rt.net + '：' + JSON.stringify(r2).slice(0, 140));
+              let wid = null;
+              let segs = 0;
+              for (let si = 0; si + 1 < rt.points.length; si++) {
+                const seg = [rt.points[si][0], rt.points[si][1],
+                             rt.points[si + 1][0], rt.points[si + 1][1]];
+                if (seg[0] === seg[2] && seg[1] === seg[3]) continue; // 零长段跳过
+                // 信号线用空名建（rt.bare），名字全部由标签给：直接写名字实测会把相邻引脚
+                // 的网络改掉（VOUT 吞掉整条 SW，26 个引脚错 6 个）；空名 + 同名标签 26/26 全对。
+                const w = await eda.sch_PrimitiveWire.create(seg, rt.bare ? '' : rt.net);
+                const id = w && typeof w.getState_PrimitiveId === 'function' ? w.getState_PrimitiveId() : null;
+                if (!id) { addErr.push(rt.net + '：第 ' + (si + 1) + ' 段 create 返回空'); break; }
+                wid = wid || id;
+                segs++;
+              }
+              if (wid) {
+                added.push({ net: rt.net, primitiveId: wid, segments: segs,
+                             points: rt.points.length, pins: rt.pinCount,
+                             label: rt.label || null, pts: rt.points });
+              } else if (!segs) {
+                addErr.push(rt.net + '：没有可落线的段');
               }
             } catch (e) {
               addErr.push(rt.net + '：' + String((e && e.message) || e).slice(0, 140));
@@ -675,9 +711,38 @@ try {
           }
           out.routesAdded = added.length;
           out.routesPlanned = plan.routes.length;
+          out.routeLabelOnly = labelOnly.length;
           out.routeAdded = added;
           out.routeAddErr = addErr.slice(0, 10);
-          out.autoRouted = added.length > 0;
+
+          // ---- 网络符号（net flag）----
+          // 电源/地网络不再拉长线串全部引脚，而是每个引脚收一个同名符号。
+          // 实测：createNetFlag(type, net, x, y, rotation, mirror) 是位置参数，
+          // (x,y) 就是符号的电气锚点（detail.pins[0] 与它完全重合），
+          // rotation 0/90/180/270 = 符号朝 上/左/下/右。
+          // 符号自己会补一条零长度锚点导线（我们手动 add 零长度线会 WIRE_GEOMETRY_INVALID）。
+          const addedFlags = [];
+          const flagErr = [];
+          for (const f of (plan.flags || [])) {
+            try {
+              const fl = await eda.sch_PrimitiveComponent.createNetFlag(
+                f.type, f.net, f.x, f.y, f.rotation, false);
+              if (!fl) { flagErr.push(f.net + '@' + f.x + ',' + f.y + '：createNetFlag 返回空'); continue; }
+              addedFlags.push({
+                net: f.net, type: f.type, kind: f.kind, x: f.x, y: f.y, rotation: f.rotation,
+                primitiveId: (typeof fl.getState_PrimitiveId === 'function') ? fl.getState_PrimitiveId() : null,
+              });
+            } catch (e) {
+              flagErr.push(f.net + '：' + String((e && e.message) || e).slice(0, 140));
+            }
+          }
+          out.flagsAdded = addedFlags.length;
+          out.flagsPlanned = (plan.flags || []).length;
+          out.flagAdded = addedFlags;
+          out.flagErr = flagErr.slice(0, 10);
+          if (addedFlags.length) out.steps.push('netFlags');
+
+          out.autoRouted = added.length > 0 || addedFlags.length > 0;
           if (added.length) out.steps.push('ownRouting');
         } else {
           try {
@@ -692,6 +757,36 @@ try {
         await refreshDocs();
         await sleep(1200);
 
+        // ---- 网络标签：给信号网络正式命名 ----
+        // 时机很关键：createNetLabel 的锚点要落在**已写入 AST 的导线上**才生效，
+        // 紧跟 add 之后调用会返回 undefined（实测）。所以放在保存刷新之后。
+        // 只给 add 传 net 也不行：保存后名字被清空（网络不存在时不留名）。
+        if (CFG.routeMode !== 'auto') {
+          const labeled = [];
+          const labelErr = [];
+          for (const rt of ((plan0 && plan0.routes) || [])) {
+            // 电源网由符号本身命名（kind=gnd/pwr）；信号网的 kind='tag'，正是要挂标签的那批
+            if (!rt.label || rt.kind === 'gnd' || rt.kind === 'pwr') continue;
+            try {
+              // 走源数据层：官方标注为 CLI 推荐路径，且不依赖前端已打开图页。
+              // 业务层 sch_PrimitiveAttribute.createNetLabel 在 headless 下稳定返回 undefined（实测）。
+              const lr = peelVal(await eda.sch_SourcePrimitiveAttribute.addNetLabel(
+                Object.assign({}, base, { net: rt.net, x: rt.label[0], y: rt.label[1] })));
+              if (lr && lr.ok !== false && (lr.primitiveId || lr.net)) {
+                labeled.push({ net: rt.net, x: rt.label[0], y: rt.label[1],
+                               primitiveId: lr.primitiveId || null });
+              } else { labelErr.push(rt.net + '：' + JSON.stringify(lr).slice(0, 140)); }
+            } catch (e) {
+              labelErr.push(rt.net + '：' + String((e && e.message) || e).slice(0, 140));
+            }
+          }
+          out.labelsAdded = labeled.length;
+          out.labelAdded = labeled;
+          out.labelErr = labelErr.slice(0, 10);
+          if (labeled.length) out.steps.push('netLabels');
+          if (labeled.length) { await refreshDocs(); await sleep(1000); }
+        }
+
         // 读回导线。注意两层 API 的签名完全不同：
         //   业务层 sch_PrimitiveWire.getAll()/get(id) 作用于当前活动图页，参数只有 net / primitiveId，
         //     传 {projectId, schematicName, pageName} 会被当成 net 名或 id 字符串，稳定返回空——
@@ -703,6 +798,7 @@ try {
           out.wireIds = arr.length;
           const grid = CFG.grid || 5;
           let offGrid = 0;
+          let zeroAnchors = 0;
           const netSeen = {};
           for (const w of arr) {
             try {
@@ -717,6 +813,12 @@ try {
               } else {
                 for (let i = 0; i + 1 < flat.length; i += 2) pts.push([flat[i], flat[i + 1]]);
               }
+              // 网络符号会自带一条零长度锚点导线（实测 net 为空），它不是我们布的线：
+              // 单独计数后跳过，否则"读回导线数"会被符号数量虚增，网格检查也会掺水。
+              if (pts.length === 2 && pts[0][0] === pts[1][0] && pts[0][1] === pts[1][1]) {
+                zeroAnchors++;
+                continue;
+              }
               for (const p of pts) {
                 if (Math.abs(p[0] - Math.round(p[0] / grid) * grid) > 1e-6 ||
                     Math.abs(p[1] - Math.round(p[1] / grid) * grid) > 1e-6) offGrid++;
@@ -729,6 +831,8 @@ try {
             } catch (e) { out.wireReadErr = String((e && e.message) || e).slice(0, 160); }
           }
           out.wiresOffGridPoints = offGrid;
+          out.flagAnchors = zeroAnchors;
+          out.wireIds = arr.length - zeroAnchors;
           out.wiresByNet = netSeen;
         } catch (e) { out.wireReadErr = String((e && e.message) || e).slice(0, 200); }
       }
@@ -741,6 +845,47 @@ try {
   // 导线数量不等于连通性：按网络名去重，才能对上"该连的网络是否都连上了"
   out.wireNets = Array.from(new Set(wires.map((w) => w.net).filter(Boolean)));
   out.ruleNets = Array.from(new Set((CFG.netRules || []).map((r) => r.net)));
+
+  // ---- 引脚网络复核 ----
+  // 导线数量对、标签数量对，都不等于脚真的接对了：同一批实测里出现过"覆盖 8/8 但
+  // 26 个引脚有 20 个被串成 COMP"的情况。唯一的真证据是把网表里每个引脚实际的网络名，
+  // 和预期规则逐条比对。这里只判读、不修改。
+  out.stage = 'pinCheck';
+  if ((CFG.routeMode || 'own') !== 'auto' && pinNetList.length) {
+    try {
+      await refreshDocs();
+      await sleep(800);
+      const nlRaw2 = peelVal(await eda.sch_Netlist.getNetlist('JLCEDA'));
+      let nl2 = nlRaw2;
+      if (typeof nl2 === 'string') nl2 = JSON.parse(nl2);
+      const byDesig = {};
+      for (const ck in ((nl2 && nl2.components) || {})) {
+        const cc = nl2.components[ck] || {};
+        const dg2 = (cc.props && cc.props.Designator) || null;
+        if (!dg2) continue;
+        const m2 = {};
+        const pm2 = cc.pinInfoMap || {};
+        for (const pn2 in pm2) m2[String(pn2)] = String((pm2[pn2] || {}).net || '');
+        byDesig[dg2] = m2;
+      }
+      let hit = 0;
+      const bad = [];
+      const actual = {};
+      for (const ent of pinNetList) {
+        const dgk = desigOf[ent.ref];
+        const kk = ent.ref + '.' + ent.pinNumber;
+        if (!dgk || !byDesig[dgk]) { bad.push(kk + '（网表里没有这个器件）'); continue; }
+        const got = byDesig[dgk][ent.pinNumber];
+        actual[kk] = got === undefined ? null : got;
+        if (got === undefined) { bad.push(kk + '（网表里没有这个引脚）'); continue; }
+        if (String(got) === String(ent.net)) hit++; 
+        else bad.push(kk + ' 期望 ' + ent.net + '，实得 ' + (got || '空'));
+      }
+      out.pinCheck = { total: pinNetList.length, matched: hit, mismatched: bad.slice(0, 20) };
+      out.pinNets = actual;
+      out.steps.push('pinCheck');
+    } catch (e) { out.pinCheckErr = String((e && e.message) || e).slice(0, 200); }
+  }
 
   out.stage = 'schDrc';
   // DRC 只判读、不改图。这不是偷懒，是实测后没有安全可行的改图接口：
@@ -798,6 +943,18 @@ try {
     }
     out.steps.push('schDrc');
   } catch (e) { out.drcErr = String((e && e.message) || e).slice(0, 220); }
+
+  out.stage = 'persist';
+  // 源数据层写入是异步落盘的：不等它，关闭会话后导线/标签会丢（实测重开工程只剩符号锚点线）。
+  // 两条链路要分开等：waitForPersistReady = 磁盘文件最新，waitForAllDocsConsistent = 画布重建完成。
+  try {
+    const pr = peelVal(await eda.sch_SourceDocument.waitForPersistReady(
+      { projectId: out.projectUuid, timeoutMs: 60000 }));
+    out.persist = pr && (pr.notApplicable === true ? 'notApplicable' : pr.waitedMs);
+    if (pr && pr.notApplicable) out.persist = 'notApplicable';
+    if (pr && Array.isArray(pr.pendingDocs) && pr.pendingDocs.length) out.persistPending = pr.pendingDocs.length;
+    out.steps.push('persist');
+  } catch (e) { out.persistErr = String((e && e.message) || e).slice(0, 200); }
 
   out.stage = 'getBomFile';
   try {
@@ -1243,7 +1400,20 @@ class LcedaBackend:
             "route_plan": result.get("routePlan"),
             "routes_added": result.get("routesAdded"),
             "routes_planned": result.get("routesPlanned"),
+            "route_label_only": result.get("routeLabelOnly"),
             "route_add_err": result.get("routeAddErr") or [],
+            "pin_check": result.get("pinCheck"),
+            "pin_check_error": result.get("pinCheckErr"),
+            "pin_nets": result.get("pinNets") or {},
+            "flags_added": result.get("flagsAdded"),
+            "flags_planned": result.get("flagsPlanned"),
+            "flag_added": result.get("flagAdded") or [],
+            "flag_err": result.get("flagErr") or [],
+            "flag_anchors": result.get("flagAnchors"),
+            "flag_nets": sorted({f.get("net") for f in (result.get("flagAdded") or []) if f.get("net")}),
+            "labels_added": result.get("labelsAdded"),
+            "label_added": result.get("labelAdded") or [],
+            "label_err": result.get("labelErr") or [],
             "geo_comps": result.get("geoComps"),
             "geo_missed": result.get("geoMissed") or [],
             "auto_routed": result.get("autoRouted"),
@@ -1263,8 +1433,12 @@ class LcedaBackend:
                             "EDA 侧未导出 BOM（通常因原理图内没有元件）",
             "wiring_note": (
                 f"注入 {result.get('netRulesApplied') or 0} 个引脚网络后，"
-                + (f"自研布线器生成 {result.get('routesAdded') or 0} 条正交折线"
-                   f"（计划 {result.get('routesPlanned') or 0} 条，全部顶点吸附 5 网格）"
+                + (f"自研布线器画 {result.get('routesAdded') or 0} 条短线"
+                   f"（计划 {result.get('routesPlanned') or 0} 条，全部顶点吸附 5 网格）、"
+                   + (f"{result.get('routeLabelOnly')} 处就地贴标签、"
+                      if result.get("routeLabelOnly") else "")
+                   + f"网络符号 {result.get('flagsAdded') or 0} 个、"
+                   f"网络标签 {result.get('labelsAdded') or 0} 个"
                    if (result.get("routeMode") or "own") == "own" else
                    f"EDA 自动布线生成 {result.get('wireCount') or 0} 条导线")
             ) if result.get("autoRouted") else

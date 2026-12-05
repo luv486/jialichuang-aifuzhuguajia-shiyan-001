@@ -135,29 +135,33 @@ python -m wish2hw --verify-lcsc
   "project_uuid": "3b607e1d23824ecb96d18b74acbe3ba3",
   "schematic_uuid": "e27c7f97b4f3d8a6",
   "steps": ["createProject", "writeArtifacts", "openProject", "findSchematic",
-            "openPage", "placeComponents", "injectNetlist", "ownRouting",
-            "schDrc", "getBomFile"],
+            "openPage", "placeComponents", "netFlags", "ownRouting",
+            "netLabels", "schDrc", "pinCheck", "persist", "getBomFile"],
   "placed_count": 15,
   "planned_count": 15,
   "route_stats": { "lcsc": 15 },
   "net_rules_applied": 42,
   "route_mode": "own",
-  "routes_added": 10,
-  "routes_planned": 10,
-  "route_plan": { "nets": 10, "routed": 10, "points": 107,
+  "routes_added": 40,
+  "routes_planned": 40,
+  "route_plan": { "nets": 10, "routed": 40, "points": 82, "flagNets": 3, "flags": 24,
                   "offGridPins": 0, "blockedSegs": 0, "skipped": [] },
-  "wire_ids": 52,
+  "flags_added": 24,
+  "labels_added": 16,
+  "wire_ids": 40,
+  "flag_anchors": 24,
   "wires_off_grid": 0,
   "wire_nets": ["VBAT", "GND", "VBUS", "CC_1", "CC_2", "TIMING",
                 "DISCH", "OUT_A", "LED_A", "PROG"],
-  "drc": { "passed": true, "total": 1,
-           "tally": { "fatalError": 0, "error": 0, "warn": 1, "other": 0 },
-           "levels": { "blocking": 0, "cosmetic": 0, "review": 1 } },
+  "pin_check": { "total": 42, "matched": 42, "mismatched": [] },
+  "drc": { "passed": true, "total": 2,
+           "tally": { "fatalError": 0, "error": 0, "warn": 2, "other": 0 },
+           "levels": { "blocking": 0, "cosmetic": 0, "review": 2 } },
   "eda_bom": { "name": "wish2hw_bom.csv", "size": 1852 }
 }
 ```
 
-关键结果：**15/15 元件按立创 C 编号精确取件并落地**，位号由 EDA 自动分配；**42 个引脚注入网表，自研布线器生成 10 条正交折线（107 个顶点，全部吸附 5 网格），10/10 网络全部连通**；读回 52 条导线、**网格外顶点 0 个**；DRC **0 fatal / 0 error / 1 warning**（唯一的 warn 是 `USBC1.B8` 空脚悬空，属设计允许）；`getBomFile` 输出 **1852 字节真实内容**。
+关键结果：**15/15 元件按立创 C 编号精确取件并落地**，位号由 EDA 自动分配；**42 个引脚全部接到设计期望的网络（引脚复核 42/42）**；布线是 **40 条引脚短线（82 顶点，全部吸附 5 网格）+ 24 个网络符号（地 14 / 电源 10）+ 16 个网络标签**，**10/10 网络连通**；**网格外顶点 0 个**；DRC **0 fatal / 0 error / 2 warning**（`USBC1.B8` 悬空 + 1 条匿名网名，均属设计允许）；`getBomFile` 输出 **1852 字节真实内容**。
 
 调用链（全部为编辑器内真实 API）：
 
@@ -174,8 +178,11 @@ python -m wish2hw --verify-lcsc
 | 取符号尺寸 | `eda.lib_Symbol.getGeometry(symbolUuid, 库UUID)` | 返回 `fullBBox`（含引脚，布局占位）与 `bodyBBox`（不含引脚，布线避让） |
 | 放元件 | `eda.sch_SourcePrimitiveComponent.add({…})` | 源数据层，不依赖界面渲染；返回 `{primitiveId, designator}` |
 | 读引脚坐标 | `eda.sch_SourcePrimitiveComponent.get({projectId, primitiveId})` | detail 里直接带 `pins[{pinNumber, pinName, x, y}]` **绝对坐标** |
-| 注入网表 | `eda.sch_Netlist.getNetlist/setNetlist('JLCEDA', json, 'Wire')` | 改 `pinInfoMap[pin].net`；枚举传 `'Wire'` 不是 `'WIRE'` |
-| 自己布线 | `eda.sch_SourcePrimitiveWire.add({…, line: [[x,y],…], net})` | 自研布线器算的正交折线；`line` 必须是**点对数组**，一个网络一次 `add` |
+| 读网表映射 | `eda.sch_Netlist.getNetlist('JLCEDA')` | **只读**，取 `pinInfoMap` 做"引脚名 → 引脚号"映射；`setNetlist` 已彻底不用（见下） |
+| 自己落线 | `eda.sch_PrimitiveWire.create([x1,y1,x2,y2], net)` | 业务层才是持久写入；入参必须是**扁平坐标串**（点对数组抛 `create failed!`）。信号线用空名建、名字交给标签 |
+| 电源符号 | `eda.sch_PrimitiveComponent.createNetFlag(type, net, x, y, rot, mirror)` | 6 个**位置参数**；`type ∈ Power/Ground/AnalogGround/ProtectGround`；`rot` 0/90/180/270 = 朝上/左/下/右；符号自带一条零长锚点线 |
+| 网络标签 | `eda.sch_SourcePrimitiveAttribute.addNetLabel({projectId, schematicName, pageName, net, x, y})` | 挂在导线上，**同名标签即同一网络**（互不相接也不会并组）；业务层 `createNetLabel` 在 headless 下稳定返回 undefined |
+| 引脚复核 | `eda.sch_Netlist.getNetlist('JLCEDA')` 逐脚比对期望网络 | 唯一能证明"真的接对了"的证据。数量对不等于接对：曾出现"覆盖 8/8 但 26 个脚有 20 个变 COMP" |
 | 读回导线 | `eda.sch_PrimitiveWire.getAll()` + `w.getState_Net()/getState_Line()` | 业务层接口**只作用于当前活动图页**，不接受 `projectId` |
 | 刷新 | `eda.sch_Document.save()` + `waitForAllDocsConsistent()` | 不刷新则网表读到旧缓存（新元件不在、net 全空）；写入后要再等 ~1s |
 | 原理图 DRC | `eda.sch_Drc.check(true, false, true)` | `includeVerboseError=true` 返回条目数组，自行按 `type` 归类 |
@@ -210,18 +217,20 @@ python -m wish2hw --verify-lcsc
 - 解析器为规则实现，覆盖常见电源/定时/传感器场景；未覆盖的表述会进入 `unknown_terms`，不臆造。
 - 目前只做"直流电源 + 定时 + 数字外设"类板卡，不含射频、电机驱动、高压隔离。
 - **工程、原理图、元件均为 EDA 真实对象**：15/15 元件按立创编号精确取件，EDA 侧可导出真实 BOM。
-- **自动接线是自研网格对齐布线器**（`wish2hw/router.js`），不是 EDA 的 `autoRouting`。原因：`autoRouting` 自选通道坐标（实测 `105.83` / `286.36` / `280.61` 恰好是两排引脚的中点），5 的倍数取中点必然产生 2.5 偏移，每条走线的端点都落在网格外，DRC 报 `NETOBJECTONGRID`。既然算通道是它自己的事，就不让它算：注入网表定住网络归属 → 读回引脚绝对坐标 → 自己生成正交折线写回。
-  - 五种板型实测：**网格外顶点 0 个，网络 100% 连通**，警告从合计 40 条降到 5 条，剩下的全是"设计允许的悬空脚"（NC / FREQ / Type-C B8 / 未用 IO），一条网格噪声都没有。
-  - 布线算法是纯函数，`node tests/test_router.mjs` 不启动 EDA 就能验证：所有顶点在 5 网格、相邻点水平或垂直、每个引脚恰好作为端点出现一次、无跨网络共线重叠。
-  - 一个网络 = 一条连续折线 = 一次 `add`。分多次 `add` 靠端点重合做 T 型连接时，端点若落在既有段中部，电气上连通但不渲染 junction，DRC 会判 `SHOWFLOATING`/`SHOWDANDLING`。
+- **自动接线是自研网格对齐布线器**（`wish2hw/router.js`），不是 EDA 的 `autoRouting`。原因：`autoRouting` 自选通道坐标（实测 `105.83` / `286.36` / `280.61` 恰好是两排引脚的中点），5 的倍数取中点必然产生 2.5 偏移，每条走线的端点都落在网格外，DRC 报 `NETOBJECTONGRID`。既然算通道是它自己的事，就不让它算：读回引脚绝对坐标 → 自己生成短线写回 → 自己命名网络。
+  - 画法不是"引脚到引脚连线"，而是**人手绘原理图的两件套**：电源网络用**网络符号**（GND/VIN/VOUT，符号落在线端），信号网络用**短线 + 同名标签**（SW/FB/BST/COMP…）。上一版把每个网络连成跨板折线，结果 5 条线在同一个 y 通道互相压线，被 EDA 并成一个 WIRE 组、整板 26 个脚有 20 个被改成 `COMP`。
+  - 五种板型实测：**引脚复核 139/139 全对**、**网格外顶点 0 个**、**网络 100% 连通**，警告从合计 40 条降到 7 条，剩下的全是"设计允许的悬空脚"（NC / FREQ / Type-C B8 / 未用 IO）与 1 条匿名网名，一条网格噪声都没有。
+  - 命名语义来自 4 个对照实验：同名但**互不相接**的两次 `create` 各成一组、各自保留网络名；两条互不相接的线挂**同名标签**后 `net` 都变成该名字且仍是独立 primitive（标签即连通）；整板直接给导线写网络名反而会串网（降压板 26 个脚错 6 个）；`setNetlist(..., 'Wire')` 会**自己画线**并把板子短接，所以干脆完全不导入网表。
+  - 退化路径也踩过坑：周边放不下标签时，**不能把标签直接放在引脚坐标上**——555 板实测 `addNetLabel` 静默失败，`TIMING` 有 1 个脚因此丢名；改成"留一格短线 + 标签挂线端"后 42/42 全对。
+  - 布线算法是纯函数，`node tests/test_router.mjs` 不启动 EDA 就能验证：顶点在 5 网格、相邻点水平或垂直、信号线 ≤3 顶点、引脚要么在线上要么有符号、无跨网络共线重叠、标签锚点不落在别的网络引脚上。
   - 引脚朝向按「引脚相对**本体框**的越界量」判定，不能按「相对框中心的方向」：STM32 的 1 号脚在 `(-85,115)`、本体框 `(-75..75, -125..125)`，按中心算会误判成朝下，实际是左侧水平伸出。
 - 接线规则按**电源拓扑**分块（`_net_rules` 先判板上有哪颗主芯片，再给网络），不再按位号平铺。平铺的教训：升压板的 `D1`（肖特基）会被 555 的 LED 规则连到 `LED_A`、`C_IN/C_OUT` 被当成去耦接到 `VBAT`，网络连错但数量看起来正常。
 - **立创编号覆盖以本机实测为准**：24 条预置编号全部回查通过，`--verify-lcsc` 可随时复验；未预置的器件会退到「料号 → 值+封装+耐压 → 名称模糊」，并在结果里如实标注用了哪条路径。
 - **同一 (值,封装) 支持按耐压择优**（`CAP_LCSC_HV`）：0402/100nF 基础库只有 16V，放到 12V 轨上过不了 1.5 倍降额，会自动换 50V 件（C110251）。但 `100uF/1206` 这类大容量件库里普遍不标耐压，运行时只能打「耐压未核实」——**12V 输入的输入滤波实际可能低于降额要求**，这是当前最该补的一条。
 - **DRC 只判读、不改图，但会分诊**：每条告警都落到具体对象（位号/引脚/网络名），按规则分三级——阻塞（fatal/error 或跑出图纸）、不影响（`NETOBJECTONGRID` 类）、待确认（如 `CHECKFLOATPIN` 引脚悬空）。`--route-mode auto` 可复现旧行为做对照。
-- **自动改图这条路走不通，有对照实验**：业务层 `sch_PrimitiveWire.modify(id,{line})` 在 headless 下不报错但几何不变；源层 `remove` 静默失败而 `add` 照常写入，会让同一网络出现两根线、引脚接网数从 26 掉到 6。连通性守卫能发现损坏，但回滚同样依赖这些接口，撤不回来。所以宁可不改，也不交付一块被改坏的板。**改不动就绕开**：不修它的布线结果，改为自己布线（见上）。详见 `docs/目标验收表.md` 第三节。
+- **自动改图这条路走不通，有对照实验**：业务层 `sch_PrimitiveWire.modify(id,{line})` 在 headless 下不报错但几何不变；源层 `remove` 静默失败而 `add` 照常写入，会让同一网络出现两根线、引脚接网数从 26 掉到 6。连通性守卫能发现损坏，但回滚同样依赖这些接口，撤不回来。所以宁可不改，也不交付一块被改坏的板。**改不动就绕开**：不修它的布线结果，改为自己按「短线 + 符号/标签」画（见上）。详见 `docs/目标验收表.md` 第四、五节。
 - **网格是 5 单位（0.05in），不是 10**。`autoRouting` 没有网格参数（`ISCH_DocumentAutoRoutingOptions` 只有 `uuids/netlist/designatorDeviceTypeMap`），无法从源头要求它对齐网格——这也是自研布线器存在的直接原因。
-- 布线器目前是「每个网络一条串联折线 + 元件本体避让 + 网格吸附」，不是完整的迷宫布线：不做跨网络拥塞优化、不做导线交叉最小化，引脚密度高的板子（如 48 脚 MCU 全用满）走线会比较绕。够用但不漂亮。
+- 布线器目前是「分组短线 + 引脚本位避让 + 网格吸附」，不是完整的迷宫布线：不做跨网络拥塞优化。引脚密度高的板子（如 48 脚 MCU 全用满）会出现个别"标签只能压着相邻文字"的位置，但电气 100% 正确。
 - 尚未转 PCB 与导出真实 Gerber；`mock` 后端的 `manufacturing/` 为链路验证用模拟文件，**不可直接下单**。
 - 成本为小批量估算，不含 PCB 与 SMT 加工费。
 
