@@ -186,11 +186,33 @@ def main(argv: list[str] | None = None) -> int:
                     if isinstance(d, dict) and "tally" in d:
                         t = d["tally"]
                         verdict = "通过" if d.get("passed") else "有硬错误"
-                        print(f"原理图 DRC：{verdict}（共 {d.get('total')} 条："
-                              f"fatal {t.get('fatalError')} / error {t.get('error')} / "
-                              f"warn {t.get('warn')} / 其他 {t.get('other')}）")
-                        for s in (d.get("samples") or [])[:4]:
-                            print(f"  - [{s['type']}] {s.get('rule') or ''} {s.get('desc') or ''}")
+                        print(f"原理图 DRC：{verdict}（fatal {t.get('fatalError')} / "
+                              f"error {t.get('error')} / warn {t.get('warn')} / 其他 {t.get('other')}）")
+                        lv = d.get("levels") or {}
+                        if lv:
+                            print(f"  分诊：共 {d.get('total')} 条 → 阻塞 {lv.get('blocking', 0)} / "
+                                  f"不影响 {lv.get('cosmetic', 0)} / 待确认 {lv.get('review', 0)}")
+                        # 同类合并：新手不需要看 8 条一模一样的网格告警，只需要知道"有几条、要不要管"
+                        groups: dict[tuple[str, str], int] = {}
+                        for it in (d.get("items") or []):
+                            key = (str(it.get("level")), str(it.get("rule")))
+                            groups[key] = groups.get(key, 0) + 1
+                        shown: set[tuple[str, str]] = set()
+                        for it in (d.get("items") or []):
+                            key = (str(it.get("level")), str(it.get("rule")))
+                            if it.get("level") == "cosmetic":
+                                if key in shown:
+                                    continue
+                                shown.add(key)
+                                print(f"  [不影响] {it.get('rule')} ×{groups[key]}：{it.get('advice')}")
+                            elif key not in shown:
+                                shown.add(key)
+                                obj = it.get("object") or ""
+                                pin = f" 引脚 {it['pin']}" if it.get("pin") else ""
+                                tag = "阻塞" if it.get("level") == "blocking" else "待确认"
+                                print(f"  [{tag}] {it.get('rule')}{' ' + obj if obj else ''}{pin}：{it.get('advice')}")
+                        if d.get("auto_fix") == "none":
+                            print(f"  自动改图：未执行（{d.get('auto_fix_reason')}）")
                     else:
                         print(f"原理图 DRC 返回：{d}")
         if backend_note:

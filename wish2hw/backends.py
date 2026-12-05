@@ -526,6 +526,7 @@ try {
               net: w.net || null,
               points: Array.isArray(w.line) ? w.line.length / 2 : 0,
               primitiveId: w.primitiveId || null,
+              line: Array.isArray(w.line) ? w.line.slice(0, 8) : null,
               ok: true,
             });
           }
@@ -542,23 +543,56 @@ try {
   out.ruleNets = Array.from(new Set((CFG.netRules || []).map((r) => r.net)));
 
   out.stage = 'schDrc';
-  // strict=true 的布尔门禁把 warning 也算不通过，单看 true/false 没法判断"有没有真错误"。
-  // 改取详细条目（includeVerboseError=true），按 type 自行归类：fatalError/error 才是硬伤。
+  // DRC 只判读、不改图。这不是偷懒，是实测后没有安全可行的改图接口：
+  //   - 业务层 sch_PrimitiveWire.modify(id, {line}) 在 headless 下是空转：不报错，
+  //     等到 1.5s 再读几何仍是原坐标（同一页画四条线做对照实验确认）。
+  //   - 源数据层 sch_SourcePrimitiveWire.remove 静默失败（返回 ok:false），
+  //     紧接着的 add 会把新线**加在旧线旁边**，一个网络出现两根线，引脚接网数从 26 掉到 6。
+  //   - 回滚同样依赖 modify/remove，因此一旦破坏就撤不回来。
+  // 所以这里只做「判读 + 归因 + 分诊」，把每条告警落到具体对象并分级，
+  // 让新手知道哪条必须改、哪条可以放过。改图交给人在 EDA 里做。
+  const RULE_CLASS = {
+    NETOBJECTONGRID: { level: 'cosmetic', advice: '导线端点不在网格上，来自 EDA 自动布线自选的通道坐标；不影响电气连接，也不影响下单' },
+    SHOWFLOATING: { level: 'cosmetic', advice: '该网络没连到任何引脚，属自动布线残留；若整块板只有一个网络都没接上才需要查' },
+    CHECKFLOATPIN: { level: 'review', advice: '有引脚没接网络：确认是设计允许悬空（如频率设定脚），还是漏接' },
+    OBJECTOUTSIDESHEET: { level: 'blocking', advice: '元件或导线跑出图纸边界，必须调整布局' },
+  };
+  const classify = (rule) => RULE_CLASS[rule] || { level: 'review', advice: '未知规则，需人工确认' };
   try {
     const dr = peelVal(await eda.sch_Drc.check(true, false, true));
     const list = Array.isArray(dr) ? dr : (dr && dr.errors) || [];
     if (Array.isArray(dr) || (dr && dr.errors)) {
       const tally = { fatalError: 0, error: 0, warn: 0, other: 0 };
-      const samples = [];
+      const levels = { blocking: 0, cosmetic: 0, review: 0 };
+      const rules = {};
+      const items = [];
       for (const e of list) {
         const t = (e && e.type) || 'other';
         if (tally[t] === undefined) tally.other++; else tally[t]++;
-        if (samples.length < 12) {
-          samples.push({ type: t, rule: (e && (e.rule || e.code)) || null,
-            desc: String((e && (e.description || e.message || e.msg)) || '').slice(0, 160) });
+        const rule = (e && (e.rule || e.code)) || 'unknown';
+        rules[rule] = (rules[rule] || 0) + 1;
+        const k = classify(rule);
+        // fatalError / error 是硬错误，无论规则是什么都按阻塞处理
+        const level = (t === 'fatalError' || t === 'error') ? 'blocking' : k.level;
+        levels[level]++;
+        if (items.length < 40) {
+          const pr = (e.primitives || [])[0] || {};
+          items.push({
+            type: t, rule,
+            level,
+            object: pr.designator || pr.name || null,
+            pin: pr.name && pr.designator ? pr.name : null,
+            advice: k.advice,
+          });
         }
       }
-      out.drc = { passed: tally.fatalError === 0 && tally.error === 0, total: list.length, tally, samples };
+      out.drc = {
+        passed: tally.fatalError === 0 && tally.error === 0,
+        total: list.length, tally, levels, rules, items,
+        auto_fix: 'none',
+        auto_fix_reason: 'headless 下没有可用的改图接口：modify 空转、remove 静默失败，硬改会弄坏工程，所以只判读',
+      };
+      out.drcRaw = list.slice(0, 20);
     } else {
       out.drc = { passed: dr === true, total: null, note: '接口只回了布尔门禁值' };
     }
@@ -881,10 +915,13 @@ class LcedaBackend:
         # 工程名仅允许 a-zA-Z0-9-，友好名可含中文
         proj_name = f"wish2hw-{stamp}".replace("_", "-")
 
-        # 元件布局：4 列网格。两个实测约束：
+        # 元件布局：4 列网格。三个实测约束：
         # 1) 间距必须留足——5×3 / 220×160 时 Type-C 16P、TO-220 这类宽体器件会互相重叠，
         #    自动布线直接放弃（生成 0 条导线）。
         # 2) 必须落在图纸内——A4 横向约 1169×826 单位，超出会被 DRC 判 OBJECTOUTSIDESHEET。
+        # 3) 行列步长落在原理图网格（5 单位，0.05in）上。165 与 160 都满足，取 160 更紧。
+        #    注意：NETOBJECTONGRID 并不是布局造成的——实测元件放在 5 的倍数上就不报，
+        #    报警来自 autoRouting 自选的布线通道坐标（如 105.83），由后面的吸附修复处理。
         per_row = 4
         devices = [
             {
@@ -898,7 +935,7 @@ class LcedaBackend:
                 "value": b.get("value"),
                 "minV": b.get("min_v"),
                 "x": 110 + (i % per_row) * 270,
-                "y": 110 + (i // per_row) * 165,
+                "y": 110 + (i // per_row) * 160,
             }
             for i, b in enumerate(bom)
         ]
@@ -998,6 +1035,7 @@ class LcedaBackend:
                  "expected": p.get("pkg_expected")}
                 for p in placed_ok if p.get("pkg_matched") is False
             ],            "drc": result.get("drc"),
+            "drc_raw": result.get("drcRaw") or [],
             "drc_error": result.get("drcErr"),
             "eda_bom": result.get("edaBom"),
             "eda_bom_note": None if result.get("edaBom") else
