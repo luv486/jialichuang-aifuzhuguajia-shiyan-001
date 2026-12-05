@@ -29,6 +29,10 @@ from .spec import DesignSpec
 MIN_CLI_VERSION = (4, 1, 70)
 RECOMMENDED_VERSION = (4, 1, 118)
 
+# 自研布线器源码：纯函数，同时被 node 单测（tests/test_router.mjs）和 EDA 模板内联复用。
+# 保持单文件，避免两份实现漂移。
+_ROUTER_JS = (Path(__file__).with_name("router.js")).read_text(encoding="utf-8")
+
 # Electron 打包应用会对 NODE_OPTIONS 报一条无害告警，统一过滤，避免污染解析
 _NOISE = re.compile(r"node_bindings\.cc")
 
@@ -66,7 +70,8 @@ class MockBackend:
     def available(self) -> tuple[bool, str]:
         return True, "mock 后端始终可用（离线模拟，不生成真实 Gerber）"
 
-    def generate(self, spec: DesignSpec, bom: list[dict[str, Any]], out_dir: Path) -> dict[str, Any]:
+    def generate(self, spec: DesignSpec, bom: list[dict[str, Any]], out_dir: Path,
+                 **_kw: Any) -> dict[str, Any]:
         out_dir.mkdir(parents=True, exist_ok=True)
         mfg = out_dir / "manufacturing"
         mfg.mkdir(exist_ok=True)
@@ -128,6 +133,9 @@ const out = { steps: [], stage: 'init' };
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 // 接口返回值可能是 {ok, value} 信封，也可能直接是值；统一在这里剥一层
 const peelVal = (r) => (r && typeof r === 'object' && 'value' in r && 'ok' in r) ? r.value : r;
+
+// === 自研布线器（源码见 wish2hw/router.js，与 node 单测共用同一份实现）===
+%ROUTER%
 
 // 刚打开的无界面会话里，用户上下文可能尚未就绪（createProject 会读 username）。
 // 先轮询读接口做预热，最多等 ~24s；预热失败不直接判死，交给 createProject 的重试兜底。
@@ -257,6 +265,8 @@ try {
       volt: declared !== null ? declared : voltFromName(x.name),
       volt_declared: declared !== null,
       cls: op['JLCPCB Part Class'] || null,
+      // 符号 UUID：布局要按 lib_Symbol.getGeometry(symbol).fullBBox 的真实占位装箱
+      symbol: op['Symbol'] || x.symbolUuid || null,
     };
   };
   // THT / SMD / MODULE 是通用描述，不做封装过滤
@@ -390,6 +400,14 @@ try {
 
   const base = { projectId: out.projectUuid, schematicName: out.schematicName, pageName: out.pageName };
   const placed = [];
+
+  // === 阶段 1：解析器件 + 取符号几何 ===
+  // 为什么要先取几何：固定 4 列布局（270 宽 × 160 高）对宽体符号是失效的。
+  // 实测 STM32F103C8T6 的符号包围盒是 170×250，比行高还高 90 单位，放在 y=110 时
+  // 上沿直接跑到 y=-15，DRC 判 OBJECTOUTSIDESHEET；OLED 模块、Type-C 16P 同理。
+  // 只有拿到 lib_Symbol.getGeometry 的 fullBBox 才能按真实占位装箱。
+  out.stage = 'resolveSymbols';
+  const pending = [];
   for (const d of (CFG.devices || [])) {
     if (!out.docReady) { placed.push({ ref: d.ref, key: d.key, ok: false, err: '图页未就绪，跳过放置' }); continue; }
     const res = await resolveDevice(d);
@@ -398,11 +416,80 @@ try {
         err: '库里没有匹配器件（编号/料号/值+封装均未命中）' });
       continue;
     }
-    const p = res.props;
+    const symUuid = (res.props && res.props.symbol) || null;
+    let geo = null;
+    if (symUuid) {
+      try {
+        geo = peelVal(await eda.lib_Symbol.getGeometry(symUuid, res.dev.libraryUuid || libUuid));
+      } catch (e) { out.symbolGeoErr = (out.symbolGeoErr || '') + d.ref + ' ' + String((e && e.message) || e).slice(0, 60) + '; '; }
+    }
+    const fb = geo && geo.fullBBox;
+    const bb = geo && geo.bodyBBox;
+    // 取不到几何就按 160×100 保守估计，宁可多占地方也不要叠在一起
+    const w = fb ? (fb.maxX - fb.minX) : 160;
+    const h = fb ? (fb.maxY - fb.minY) : 100;
+    pending.push({
+      d, res,
+      w, h,
+      minX: fb ? fb.minX : -w / 2,
+      minY: fb ? fb.minY : -h / 2,
+      body: bb ? { dx1: bb.minX, dy1: bb.minY, dx2: bb.maxX, dy2: bb.maxY } : null,
+      full: fb ? { dx1: fb.minX, dy1: fb.minY, dx2: fb.maxX, dy2: fb.maxY } : null,
+      hasGeo: !!fb,
+    });
+  }
+  out.symbolsResolved = pending.filter((p) => p.hasGeo).length;
+  out.symbolsTotal = pending.length;
+
+  // === 阶段 2：按真实尺寸装箱 ===
+  // 行内水平排布、同一行元件的外框垂直居中对齐、行高取该行最高者。
+  // 上下各留 150 单位：原理图 Y 轴方向在 API 层是黑盒，两侧都留边就不怕算反。
+  const PG = CFG.page || { w: 1169, h: 826 };
+  const MARGIN_X = 70, MARGIN_TOP = 150, MARGIN_BOTTOM = 150;
+  const GAP_X = 70, GAP_Y = 60;
+  const snapG = CFG.grid || 5;
+  const snapTo = (v, g) => Math.round(v / g) * g;
+  let curX = MARGIN_X, rowTop = MARGIN_TOP, rowH = 0;
+  const layoutWarn = [];
+  for (const it of pending) {
+    if (curX + it.w > PG.w - MARGIN_X && curX > MARGIN_X) {
+      curX = MARGIN_X;
+      rowTop += rowH + GAP_Y;
+      rowH = 0;
+    }
+    // 外框垂直居中于行，元件原点 = 外框左边界 - minX
+    const boxCy = rowTop + Math.max(rowH, it.h) / 2;
+    const originX = snapTo(curX - it.minX, snapG);
+    const originY = snapTo(boxCy - (it.minY + it.h / 2), snapG);
+    it.x = originX;
+    it.y = originY;
+    it.box = {
+      x1: originX + it.minX, y1: originY + it.minY,
+      x2: originX + it.minX + it.w, y2: originY + it.minY + it.h,
+    };
+    curX += it.w + GAP_X;
+    rowH = Math.max(rowH, it.h);
+    if (it.box.x1 < 0 || it.box.x2 > PG.w) layoutWarn.push(it.d.ref + ' 横向超出图纸');
+    if (it.box.y1 < 0 || it.box.y2 > PG.h) layoutWarn.push(it.d.ref + ' 纵向超出图纸');
+  }
+  const usedBottom = rowTop + rowH;
+  out.layout = {
+    items: pending.map((p) => ({ ref: p.d.ref, w: Math.round(p.w), h: Math.round(p.h),
+                                  x: p.x, y: p.y, box: p.box, geo: p.hasGeo })),
+    rowsBottom: usedBottom,
+    page: PG,
+    warn: layoutWarn,
+  };
+  if (layoutWarn.length) out.layoutWarn = layoutWarn;
+
+  // === 阶段 3：落图 ===
+  out.stage = 'placeComponents';
+  for (const it of pending) {
+    const d = it.d, res = it.res, p = res.props;
     const pkgMatched = (res.pkgOk !== undefined) ? res.pkgOk : fpOk(p, expectPkg(d.pkg));
     try {
       const r = await eda.sch_SourcePrimitiveComponent.add(Object.assign({}, base, {
-        libraryUuid: res.dev.libraryUuid || libUuid, name: res.dev.name, x: d.x, y: d.y,
+        libraryUuid: res.dev.libraryUuid || libUuid, name: res.dev.name, x: it.x, y: it.y,
       }));
       const v = (r && r.value) || {};
       placed.push({
@@ -412,6 +499,12 @@ try {
         // 库里没写耐压时 voltOk 会放行，但必须显式标注"耐压未核实"，不能当已校验
         min_v: d.minV || null, volt_unverified: !!(d.minV && p.volt === null),
         pkg_expected: d.pkg || null, pkg_matched: pkgMatched,
+        x: it.x, y: it.y, symW: Math.round(it.w), symH: Math.round(it.h),
+        // 本体绝对框（不含引脚伸出部分），布线器用它做避让障碍
+        body: it.body ? {
+          x1: it.x + it.body.dx1, y1: it.y + it.body.dy1,
+          x2: it.x + it.body.dx2, y2: it.y + it.body.dy2,
+        } : null,
         primitiveId: v.primitiveId || null, designator: v.designator || null, ok: !!(v.primitiveId),
       });
     } catch (e) {
@@ -444,6 +537,9 @@ try {
   out.designatorMap = desigOf;
 
   const rules = CFG.netRules || [];
+  // 引脚落点清单：{ref, pinNumber, net}。布线器按网络聚合这些落点算走线，
+  // 位号必须用 ref（BOM 位号）而不是 designator，因为元件几何也是按 ref 索引的。
+  const pinNetList = [];
   if (rules.length && okCount) {
     await refreshDocs();
     try {
@@ -500,6 +596,8 @@ try {
         }
         if (key === null) { missed.push(target + ':' + r.pinName + '（引脚名不存在）'); continue; }
         pinMap[key].net = r.net;
+        // key 是引脚号（网表 pinInfoMap 的键），布线器按引脚号定位几何坐标
+        pinNetList.push({ ref: r.ref, pinNumber: String(key), net: r.net });
         applied++;
       }
       out.netRulesApplied = applied;
@@ -511,25 +609,127 @@ try {
         if (out.setNetlistOk) out.steps.push('injectNetlist');
         await refreshDocs();
 
-        try {
-          const ar = await eda.sch_Document.autoRouting();
-          out.autoRouted = (ar === undefined) || (ar === true) || (ar && ar.ok !== false);
-          if (out.autoRouted) out.steps.push('autoRouting');
-        } catch (e) { out.autoRouteErr = String((e && e.message) || e).slice(0, 200); }
+        const routeMode = CFG.routeMode || 'own';
+        out.routeMode = routeMode;
 
-        await refreshDocs();
-        try {
-          const wl = peelVal(await eda.sch_PrimitiveWire.getAll());
-          const arr = Array.isArray(wl) ? wl : [];
-          for (const w of arr) {
-            wires.push({
-              net: w.net || null,
-              points: Array.isArray(w.line) ? w.line.length / 2 : 0,
-              primitiveId: w.primitiveId || null,
-              line: Array.isArray(w.line) ? w.line.slice(0, 8) : null,
-              ok: true,
-            });
+        if (routeMode === 'own') {
+          // ---- 自研网格对齐布线 ----
+          // 引脚坐标只能运行时取：sch_SourcePrimitiveComponent.get 直接返回每个引脚的绝对坐标，
+          // 这是布线器的地基。别拿元件 x/y 加符号偏移自己算——库里符号尺寸各不相同，算不准。
+          const geoComps = [];
+          const geoMissed = [];
+          for (const p of placed) {
+            if (!p.ok || !p.primitiveId) { geoMissed.push(p.ref + '（未放置）'); continue; }
+            try {
+              const det = peelVal(await eda.sch_SourcePrimitiveComponent.get(
+                Object.assign({}, base, { primitiveId: p.primitiveId })));
+              if (det && Array.isArray(det.pins) && det.pins.length) {
+                geoComps.push({
+                  ref: p.ref, designator: det.designator || p.designator,
+                  x: det.x, y: det.y, pins: det.pins,
+                  bbox: p.body || null,
+                });
+              } else { geoMissed.push(p.ref + '（无引脚数据）'); }
+            } catch (e) {
+              geoMissed.push(p.ref + '（' + String((e && e.message) || e).slice(0, 60) + '）');
+            }
           }
+          out.geoComps = geoComps.length;
+          out.geoMissed = geoMissed;
+
+          const byNet = {};
+          for (const it of pinNetList) {
+            if (!byNet[it.net]) byNet[it.net] = [];
+            byNet[it.net].push({ ref: it.ref, pinNumber: it.pinNumber });
+          }
+          const netsIn = Object.keys(byNet).map((n) => ({ net: n, pins: byNet[n] }));
+          const plan = WISH2HW_ROUTER.planRoutes({
+            components: geoComps, nets: netsIn,
+            grid: CFG.grid || 5, stub: CFG.stub || 20,
+            page: CFG.page || { w: 1169, h: 826 },
+          });
+          out.routePlan = {
+            nets: plan.stats.nets, routed: plan.stats.routed,
+            points: plan.stats.points, offGridPins: plan.stats.offGridPins,
+            blockedSegs: plan.stats.blockedSegs,
+            skipped: plan.skipped.slice(0, 24),
+          };
+
+          // 一个网络一条折线、一次 add：同组内段段首尾相接才是可靠连通，
+          // 分多次 add 靠端点重合做 T 型连接时，端点落在段中部会被 DRC 判悬空。
+          const added = [];
+          const addErr = [];
+          for (const rt of plan.routes) {
+            try {
+              const r2 = peelVal(await eda.sch_SourcePrimitiveWire.add(
+                Object.assign({}, base, { line: rt.points, net: rt.net })));
+              if (r2 && r2.ok !== false && (r2.primitiveId || r2.net)) {
+                added.push({ net: rt.net, primitiveId: r2.primitiveId || null,
+                             points: rt.points.length, pins: rt.pinCount });
+              } else {
+                addErr.push(rt.net + '：' + JSON.stringify(r2).slice(0, 140));
+              }
+            } catch (e) {
+              addErr.push(rt.net + '：' + String((e && e.message) || e).slice(0, 140));
+            }
+          }
+          out.routesAdded = added.length;
+          out.routesPlanned = plan.routes.length;
+          out.routeAdded = added;
+          out.routeAddErr = addErr.slice(0, 10);
+          out.autoRouted = added.length > 0;
+          if (added.length) out.steps.push('ownRouting');
+        } else {
+          try {
+            const ar = await eda.sch_Document.autoRouting();
+            out.autoRouted = (ar === undefined) || (ar === true) || (ar && ar.ok !== false);
+            if (out.autoRouted) out.steps.push('autoRouting');
+          } catch (e) { out.autoRouteErr = String((e && e.message) || e).slice(0, 200); }
+        }
+
+        // 写入异步生效：add 返回 ok 只代表写进了 Source 数据，
+        // 网表 / DRC / 区域查询要等约 1 秒才刷新（文档明确写了，实测也如此）。
+        await refreshDocs();
+        await sleep(1200);
+
+        // 读回导线。注意两层 API 的签名完全不同：
+        //   业务层 sch_PrimitiveWire.getAll()/get(id) 作用于当前活动图页，参数只有 net / primitiveId，
+        //     传 {projectId, schematicName, pageName} 会被当成 net 名或 id 字符串，稳定返回空——
+        //     这就是"写入成功但网络覆盖 0/5"的原因。
+        //   源数据层 sch_SourcePrimitiveComponent.get(options) 才需要 projectId。
+        try {
+          const wl = await eda.sch_PrimitiveWire.getAll();
+          const arr = Array.isArray(wl) ? wl : ((wl && Array.isArray(wl.value)) ? wl.value : []);
+          out.wireIds = arr.length;
+          const grid = CFG.grid || 5;
+          let offGrid = 0;
+          const netSeen = {};
+          for (const w of arr) {
+            try {
+              const net = (typeof w.getState_Net === 'function') ? w.getState_Net() : (w.net || null);
+              const line = (typeof w.getState_Line === 'function') ? w.getState_Line() : (w.line || []);
+              const id = (typeof w.getState_PrimitiveId === 'function') ? w.getState_PrimitiveId() : (w.primitiveId || null);
+              const flat = Array.isArray(line) ? line : [];
+              // line 可能是点对数组 [[x,y],...] 或扁平坐标串 [x1,y1,x2,y2,...]
+              const pts = [];
+              if (flat.length && Array.isArray(flat[0])) {
+                for (const p of flat) pts.push([p[0], p[1]]);
+              } else {
+                for (let i = 0; i + 1 < flat.length; i += 2) pts.push([flat[i], flat[i + 1]]);
+              }
+              for (const p of pts) {
+                if (Math.abs(p[0] - Math.round(p[0] / grid) * grid) > 1e-6 ||
+                    Math.abs(p[1] - Math.round(p[1] / grid) * grid) > 1e-6) offGrid++;
+              }
+              if (net) netSeen[net] = (netSeen[net] || 0) + 1;
+              wires.push({
+                net: net || null, points: pts.length, primitiveId: id,
+                line: pts.slice(0, 8), onGrid: offGrid === 0, ok: true,
+              });
+            } catch (e) { out.wireReadErr = String((e && e.message) || e).slice(0, 160); }
+          }
+          out.wiresOffGridPoints = offGrid;
+          out.wiresByNet = netSeen;
         } catch (e) { out.wireReadErr = String((e && e.message) || e).slice(0, 200); }
       }
     } catch (e) {
@@ -902,27 +1102,27 @@ class LcedaBackend:
 
         return [{"ref": r, "pinName": p, "net": n} for (r, p, n) in rules]
 
-    def generate(self, spec: DesignSpec, bom: list[dict[str, Any]], out_dir: Path) -> dict[str, Any]:
+    def generate(self, spec: DesignSpec, bom: list[dict[str, Any]], out_dir: Path,
+                 route_mode: str = "own", stub: int = 20) -> dict[str, Any]:
+        """route_mode: 'own' 走自研网格对齐布线；'auto' 退回 EDA autoRouting（仅对照实验用）。"""
         ok, msg = self.available()
         if not ok:
             raise BackendError(msg)
 
         out_dir = Path(out_dir).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
+        route_mode = "auto" if route_mode == "auto" else "own"
+        import_stub = int(stub) - int(stub) % 5 or 20
 
         stamp = time.strftime("%Y%m%d_%H%M%S")
         friendly = f"wish2hw_{stamp}"
         # 工程名仅允许 a-zA-Z0-9-，友好名可含中文
         proj_name = f"wish2hw-{stamp}".replace("_", "-")
 
-        # 元件布局：4 列网格。三个实测约束：
-        # 1) 间距必须留足——5×3 / 220×160 时 Type-C 16P、TO-220 这类宽体器件会互相重叠，
-        #    自动布线直接放弃（生成 0 条导线）。
-        # 2) 必须落在图纸内——A4 横向约 1169×826 单位，超出会被 DRC 判 OBJECTOUTSIDESHEET。
-        # 3) 行列步长落在原理图网格（5 单位，0.05in）上。165 与 160 都满足，取 160 更紧。
-        #    注意：NETOBJECTONGRID 并不是布局造成的——实测元件放在 5 的倍数上就不报，
-        #    报警来自 autoRouting 自选的布线通道坐标（如 105.83），由后面的吸附修复处理。
-        per_row = 4
+        # 元件布局不再在这里定坐标：固定列距对宽体符号是失效的
+        # （STM32F103C8T6 符号 170×250、OLED 模块更宽，270×160 的格子装不下，
+        #   放上去直接触发 OBJECTOUTSIDESHEET）。改由 EDA 侧先取 lib_Symbol.getGeometry
+        # 的 fullBBox 真实占位，再按行装箱，见模板的「阶段 2：按真实尺寸装箱」。
         devices = [
             {
                 "ref": b["ref"],
@@ -934,10 +1134,8 @@ class LcedaBackend:
                 "pin": b.get("lcsc_pn"),
                 "value": b.get("value"),
                 "minV": b.get("min_v"),
-                "x": 110 + (i % per_row) * 270,
-                "y": 110 + (i // per_row) * 160,
             }
-            for i, b in enumerate(bom)
+            for b in bom
         ]
 
         cfg = {
@@ -946,9 +1144,15 @@ class LcedaBackend:
             # 用正斜杠：实测 EDA 侧对反斜杠拼接的目录串返回 false，正斜杠稳定可写
             "outDir": out_dir.as_posix(),
             "devices": devices,
-            # 自动接线走「网表注入 + EDA 自动布线」：给出 位号+引脚名 -> 网络名 的规则，
-            # EDA 侧改 pinInfoMap.net 后调 autoRouting，由 EDA 自己算带避让的走线。
+            # 接线走「网表注入 + 自研网格对齐布线」：先注入 位号+引脚名 -> 网络名 定住网络归属，
+            # 再读回每个引脚的绝对坐标，由 wish2hw/router.js 算正交折线并逐网络写回。
+            # routeMode='auto' 时退回 EDA 的 autoRouting（只用于对照实验）。
             "netRules": self._net_rules(bom),
+            "routeMode": route_mode,
+            # 原理图网格 5 单位（0.05in）；A4 横向约 1169×826
+            "grid": 5,
+            "stub": import_stub,
+            "page": {"w": 1169, "h": 826},
             "files": [
                 {"name": "bom.csv", "text": self._bom_csv(bom)},
                 {"name": "eda_project.json", "text": json.dumps({
@@ -962,7 +1166,9 @@ class LcedaBackend:
                 }, ensure_ascii=False, indent=2)},
             ],
         }
-        code = _JS_TEMPLATE.replace("%CONFIG%", json.dumps(cfg, ensure_ascii=False))
+        code = (_JS_TEMPLATE
+                .replace("%CONFIG%", json.dumps(cfg, ensure_ascii=False))
+                .replace("%ROUTER%", _ROUTER_JS))
 
         sid = self.open_session(headless=True)
         try:
@@ -999,6 +1205,11 @@ class LcedaBackend:
             "placed_count": len(placed_ok),
             "planned_count": len(devices),
             "placed": placed,
+            "layout": result.get("layout"),
+            "layout_warn": result.get("layoutWarn") or [],
+            "symbols_resolved": result.get("symbolsResolved"),
+            "symbols_total": result.get("symbolsTotal"),
+            "symbol_geo_error": result.get("symbolGeoErr"),
             "lcsc_resolved": [
                 {"ref": p.get("ref"), "lcsc": p.get("lcsc"), "route": p.get("route"),
                  "device": p.get("device"), "value_found": p.get("value_found"),
@@ -1021,10 +1232,20 @@ class LcedaBackend:
             ],
             "wires": result.get("wires") or [],
             "wire_count": result.get("wireCount"),
+            "wire_ids": result.get("wireIds"),
+            "wires_off_grid": result.get("wiresOffGridPoints"),
+            "wires_by_net": result.get("wiresByNet") or {},
             "wire_nets": result.get("wireNets") or [],
             "rule_nets": result.get("ruleNets") or [],
             "net_rules_applied": result.get("netRulesApplied"),
             "net_rules_missed": result.get("netRulesMissed") or [],
+            "route_mode": result.get("routeMode") or route_mode,
+            "route_plan": result.get("routePlan"),
+            "routes_added": result.get("routesAdded"),
+            "routes_planned": result.get("routesPlanned"),
+            "route_add_err": result.get("routeAddErr") or [],
+            "geo_comps": result.get("geoComps"),
+            "geo_missed": result.get("geoMissed") or [],
             "auto_routed": result.get("autoRouted"),
             "auto_route_error": result.get("autoRouteErr"),
             "netlist_error": result.get("netlistErr"),
@@ -1041,11 +1262,13 @@ class LcedaBackend:
             "eda_bom_note": None if result.get("edaBom") else
                             "EDA 侧未导出 BOM（通常因原理图内没有元件）",
             "wiring_note": (
-                f"按网表规则注入 {result.get('netRulesApplied') or 0} 个引脚网络，"
-                f"EDA 自动布线生成 {result.get('wireCount') or 0} 条导线"
-                if result.get("autoRouted") else
-                "网表注入或自动布线未生效，详见 netlist_error / auto_route_error"
-            ),
+                f"注入 {result.get('netRulesApplied') or 0} 个引脚网络后，"
+                + (f"自研布线器生成 {result.get('routesAdded') or 0} 条正交折线"
+                   f"（计划 {result.get('routesPlanned') or 0} 条，全部顶点吸附 5 网格）"
+                   if (result.get("routeMode") or "own") == "own" else
+                   f"EDA 自动布线生成 {result.get('wireCount') or 0} 条导线")
+            ) if result.get("autoRouted") else
+            "网表注入或布线未生效，详见 netlist_error / auto_route_error / route_add_err",
             "note": "工程、原理图、元件均为 EDA 真实对象；bom.csv 由本工具选型结果生成。",
         }
 

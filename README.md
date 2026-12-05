@@ -135,22 +135,29 @@ python -m wish2hw --verify-lcsc
   "project_uuid": "3b607e1d23824ecb96d18b74acbe3ba3",
   "schematic_uuid": "e27c7f97b4f3d8a6",
   "steps": ["createProject", "writeArtifacts", "openProject", "findSchematic",
-            "openPage", "placeComponents", "injectNetlist", "autoRouting",
+            "openPage", "placeComponents", "injectNetlist", "ownRouting",
             "schDrc", "getBomFile"],
   "placed_count": 15,
   "planned_count": 15,
   "route_stats": { "lcsc": 15 },
   "net_rules_applied": 42,
-  "wire_count": 10,
+  "route_mode": "own",
+  "routes_added": 10,
+  "routes_planned": 10,
+  "route_plan": { "nets": 10, "routed": 10, "points": 107,
+                  "offGridPins": 0, "blockedSegs": 0, "skipped": [] },
+  "wire_ids": 52,
+  "wires_off_grid": 0,
   "wire_nets": ["VBAT", "GND", "VBUS", "CC_1", "CC_2", "TIMING",
                 "DISCH", "OUT_A", "LED_A", "PROG"],
-  "drc": { "passed": true, "total": 10,
-           "tally": { "fatalError": 0, "error": 0, "warn": 10, "other": 0 } },
+  "drc": { "passed": true, "total": 1,
+           "tally": { "fatalError": 0, "error": 0, "warn": 1, "other": 0 },
+           "levels": { "blocking": 0, "cosmetic": 0, "review": 1 } },
   "eda_bom": { "name": "wish2hw_bom.csv", "size": 1852 }
 }
 ```
 
-关键结果：**15/15 元件按立创 C 编号精确取件并落地**，位号由 EDA 自动分配；**42 个引脚注入网表，EDA 自动布线生成 10 条导线，10/10 网络全部连通**；DRC **0 fatal / 0 error / 10 warning**；`getBomFile` 输出 **1852 字节真实内容**。
+关键结果：**15/15 元件按立创 C 编号精确取件并落地**，位号由 EDA 自动分配；**42 个引脚注入网表，自研布线器生成 10 条正交折线（107 个顶点，全部吸附 5 网格），10/10 网络全部连通**；读回 52 条导线、**网格外顶点 0 个**；DRC **0 fatal / 0 error / 1 warning**（唯一的 warn 是 `USBC1.B8` 空脚悬空，属设计允许）；`getBomFile` 输出 **1852 字节真实内容**。
 
 调用链（全部为编辑器内真实 API）：
 
@@ -164,10 +171,13 @@ python -m wish2hw --verify-lcsc
 | 激活图页 | `eda.dmt_EditorControl.openDocument(图页UUID, splitScreenId)` + `waitForDocumentReady` | **必须传图页 UUID**；`splitScreenId` 取自 `getSplitScreenTree().id` |
 | 按编号取件 | `eda.lib_Device.getByLcscIds([C编号], 系统库UUID, true)` | 唯一标识取件；官方注明**不依赖库索引就绪**，冷启动可用 |
 | 按料号取件 | `eda.lib_Device.search(<精确料号>)` | 如 `0402WGF6202TCE` 唯一命中 62kΩ 0402，覆盖任意算出的阻值 |
+| 取符号尺寸 | `eda.lib_Symbol.getGeometry(symbolUuid, 库UUID)` | 返回 `fullBBox`（含引脚，布局占位）与 `bodyBBox`（不含引脚，布线避让） |
 | 放元件 | `eda.sch_SourcePrimitiveComponent.add({…})` | 源数据层，不依赖界面渲染；返回 `{primitiveId, designator}` |
+| 读引脚坐标 | `eda.sch_SourcePrimitiveComponent.get({projectId, primitiveId})` | detail 里直接带 `pins[{pinNumber, pinName, x, y}]` **绝对坐标** |
 | 注入网表 | `eda.sch_Netlist.getNetlist/setNetlist('JLCEDA', json, 'Wire')` | 改 `pinInfoMap[pin].net`；枚举传 `'Wire'` 不是 `'WIRE'` |
-| 自动接线 | `eda.sch_Document.autoRouting()` | 由 EDA 自己算带避让折点的走线，不用猜引脚坐标 |
-| 刷新 | `eda.sch_Document.save()` + `waitForAllDocsConsistent()` | 不刷新则网表读到旧缓存（新元件不在、net 全空） |
+| 自己布线 | `eda.sch_SourcePrimitiveWire.add({…, line: [[x,y],…], net})` | 自研布线器算的正交折线；`line` 必须是**点对数组**，一个网络一次 `add` |
+| 读回导线 | `eda.sch_PrimitiveWire.getAll()` + `w.getState_Net()/getState_Line()` | 业务层接口**只作用于当前活动图页**，不接受 `projectId` |
+| 刷新 | `eda.sch_Document.save()` + `waitForAllDocsConsistent()` | 不刷新则网表读到旧缓存（新元件不在、net 全空）；写入后要再等 ~1s |
 | 原理图 DRC | `eda.sch_Drc.check(true, false, true)` | `includeVerboseError=true` 返回条目数组，自行按 `type` 归类 |
 | 工件落盘 | `eda.sys_FileSystem.saveFileToFileSystem(目录, Blob, 文件名)` | 正斜杠路径；须在建工程前调用 |
 | 导出 BOM | `eda.sch_ManufactureData.getBomFile(名, 'csv')` | **元件落地后才有内容** |
@@ -189,21 +199,29 @@ python -m wish2hw --verify-lcsc
 12. **`searchByProperties({partNumber})` 是坏的**：该版本稳定返回空数组（属性过滤退化）。但 `search(<精确料号>)` 反而唯一命中 —— 所以"值 → JLC 料号 → 精确搜索"是可行路径，而"属性精确检索"不可行。
 13. **`getByLcscIds` 返回的对象缺点位**：`footprintName` 为空、`footprint.name` 为空串，封装信息只能从 `otherProperty["Supplier Footprint"]` 读；`Value` / `Voltage Rating` 同理。
 14. **网表里的引脚名不等于数据手册**：同一颗 NE555，`C504549` 写 `RESET`，`C7593` 写 `RST`。LED（`NCD0805R1`）的引脚名是符号 `+` / `-`，名字匹配会退化成空串，只能按**引脚号**定位。规则里要支持别名与 `#引脚号` 两种写法。
-15. **元件必须落在图纸内**：A4 横向约 1169×826 单位，坐标超界会被 DRC 判 `OBJECTOUTSIDESHEET`。但间距也不能太小 —— 5×3 / 220×160 时 Type-C 16P 这类宽体件互相重叠，`autoRouting` 直接生成 0 条导线。实测 4 列 / 270×165 是从"全连通"倒推出来的可用值。
+15. **布局不能硬编码列距**：A4 横向约 1169×826 单位，超界会被 DRC 判 `OBJECTOUTSIDESHEET`。而符号尺寸差异极大——`STM32F103C8T6` 的 `fullBBox` 是 **170×250**，比原来 160 的行高还高 90；OLED 模块、Type-C 16P 同理。固定 4 列 / 270×160 必然重叠或出界（实测 MCU 板 8 条阻塞告警）。解法是先取 `lib_Symbol.getGeometry().fullBBox` 的真实占位，再按行装箱。
 16. **`sch_Drc.check` 的 `strict=true` 把 warning 也算不通过**：所以"只有 warning 却返回 false"是设计如此。要区分真错误，必须传 `includeVerboseError=true` 拿条目数组。
+17. **两层 API 的签名完全不同，混用会静默失败**：`sch_PrimitiveWire.getAll()` / `get(id)` 是业务层，只看当前活动图页，参数只有 `net` / `primitiveId`；传 `{projectId, schematicName, pageName}` 会被当成网络名或 id 字符串，**稳定返回空数组**。这正是"导线明明写入成功、网络覆盖却显示 0/N"的原因——当时误以为是布线失败。要 `projectId` 的是源数据层 `sch_SourcePrimitiveComponent.get(options)`。
+18. **官方 API 类型定义就在安装目录，别猜参数**：`resources/app/assets/pro-api/<版本>/api-types.d.ts`，21 万行，含签名、参数说明和可运行示例。`createNetFlag(type, net, x, y)` 是**位置参数**，传对象字面量会抛"数据不符合规范"——这种错误光看返回值根本查不出来。
+19. **`sch_SourcePrimitiveWire.add` 的 `line` 只认两种写法**：点对 `[[x,y],[x,y],…]` 或分段坐标串 `[[x1,y1,x2,y2,…],…]`。扁平 `[x1,y1,x2,y2]` 是过渡别名（首次使用内部告警）。且**相邻两点必须水平或垂直**，斜线直接返回 `WIRE_GEOMETRY_INVALID`。
 
 ## 已知限制
 
 - 解析器为规则实现，覆盖常见电源/定时/传感器场景；未覆盖的表述会进入 `unknown_terms`，不臆造。
 - 目前只做"直流电源 + 定时 + 数字外设"类板卡，不含射频、电机驱动、高压隔离。
 - **工程、原理图、元件均为 EDA 真实对象**：15/15 元件按立创编号精确取件，EDA 侧可导出真实 BOM。
-- **自动接线靠"注入网表 + EDA 自动布线"**，不自算引脚坐标。已覆盖 5 种板型：555 定时（10/10 网络）、MT3608 升压（5/5）、MP1584 开关降压（8/8）、AMS1117 LDO（3/3）、降压+MCU/OLED/I2C（11/11），全部 100% 连通且 DRC 零 error。
+- **自动接线是自研网格对齐布线器**（`wish2hw/router.js`），不是 EDA 的 `autoRouting`。原因：`autoRouting` 自选通道坐标（实测 `105.83` / `286.36` / `280.61` 恰好是两排引脚的中点），5 的倍数取中点必然产生 2.5 偏移，每条走线的端点都落在网格外，DRC 报 `NETOBJECTONGRID`。既然算通道是它自己的事，就不让它算：注入网表定住网络归属 → 读回引脚绝对坐标 → 自己生成正交折线写回。
+  - 五种板型实测：**网格外顶点 0 个，网络 100% 连通**，警告从合计 40 条降到 5 条，剩下的全是"设计允许的悬空脚"（NC / FREQ / Type-C B8 / 未用 IO），一条网格噪声都没有。
+  - 布线算法是纯函数，`node tests/test_router.mjs` 不启动 EDA 就能验证：所有顶点在 5 网格、相邻点水平或垂直、每个引脚恰好作为端点出现一次、无跨网络共线重叠。
+  - 一个网络 = 一条连续折线 = 一次 `add`。分多次 `add` 靠端点重合做 T 型连接时，端点若落在既有段中部，电气上连通但不渲染 junction，DRC 会判 `SHOWFLOATING`/`SHOWDANDLING`。
+  - 引脚朝向按「引脚相对**本体框**的越界量」判定，不能按「相对框中心的方向」：STM32 的 1 号脚在 `(-85,115)`、本体框 `(-75..75, -125..125)`，按中心算会误判成朝下，实际是左侧水平伸出。
 - 接线规则按**电源拓扑**分块（`_net_rules` 先判板上有哪颗主芯片，再给网络），不再按位号平铺。平铺的教训：升压板的 `D1`（肖特基）会被 555 的 LED 规则连到 `LED_A`、`C_IN/C_OUT` 被当成去耦接到 `VBAT`，网络连错但数量看起来正常。
 - **立创编号覆盖以本机实测为准**：24 条预置编号全部回查通过，`--verify-lcsc` 可随时复验；未预置的器件会退到「料号 → 值+封装+耐压 → 名称模糊」，并在结果里如实标注用了哪条路径。
 - **同一 (值,封装) 支持按耐压择优**（`CAP_LCSC_HV`）：0402/100nF 基础库只有 16V，放到 12V 轨上过不了 1.5 倍降额，会自动换 50V 件（C110251）。但 `100uF/1206` 这类大容量件库里普遍不标耐压，运行时只能打「耐压未核实」——**12V 输入的输入滤波实际可能低于降额要求**，这是当前最该补的一条。
-- **DRC 只判读、不改图，但会分诊**：每条告警都落到具体对象（位号/引脚/网络名），按规则分三级——阻塞（fatal/error 或跑出图纸）、不影响（`NETOBJECTONGRID` 类）、待确认（如 `CHECKFLOATPIN` 引脚悬空）。`NETOBJECTONGRID` 来自 EDA 自动布线自选的通道坐标（如 `105.83`），实测对电气连接与下单无影响。
-- **自动改图这条路走不通，有对照实验**：业务层 `sch_PrimitiveWire.modify(id,{line})` 在 headless 下不报错但几何不变；源层 `remove` 静默失败而 `add` 照常写入，会让同一网络出现两根线、引脚接网数从 26 掉到 6。连通性守卫能发现损坏，但回滚同样依赖这些接口，撤不回来。所以宁可不改，也不交付一块被改坏的板。详见 `docs/目标验收表.md` 第三节。
-- 顺带纠正一个前提：原理图网格是 **5 单位（0.05in）**，不是 10。`autoRouting` 没有网格参数（`ISCH_DocumentAutoRoutingOptions` 只有 `uuids/netlist/designatorDeviceTypeMap`），所以无法从源头要求它对齐网格。
+- **DRC 只判读、不改图，但会分诊**：每条告警都落到具体对象（位号/引脚/网络名），按规则分三级——阻塞（fatal/error 或跑出图纸）、不影响（`NETOBJECTONGRID` 类）、待确认（如 `CHECKFLOATPIN` 引脚悬空）。`--route-mode auto` 可复现旧行为做对照。
+- **自动改图这条路走不通，有对照实验**：业务层 `sch_PrimitiveWire.modify(id,{line})` 在 headless 下不报错但几何不变；源层 `remove` 静默失败而 `add` 照常写入，会让同一网络出现两根线、引脚接网数从 26 掉到 6。连通性守卫能发现损坏，但回滚同样依赖这些接口，撤不回来。所以宁可不改，也不交付一块被改坏的板。**改不动就绕开**：不修它的布线结果，改为自己布线（见上）。详见 `docs/目标验收表.md` 第三节。
+- **网格是 5 单位（0.05in），不是 10**。`autoRouting` 没有网格参数（`ISCH_DocumentAutoRoutingOptions` 只有 `uuids/netlist/designatorDeviceTypeMap`），无法从源头要求它对齐网格——这也是自研布线器存在的直接原因。
+- 布线器目前是「每个网络一条串联折线 + 元件本体避让 + 网格吸附」，不是完整的迷宫布线：不做跨网络拥塞优化、不做导线交叉最小化，引脚密度高的板子（如 48 脚 MCU 全用满）走线会比较绕。够用但不漂亮。
 - 尚未转 PCB 与导出真实 Gerber；`mock` 后端的 `manufacturing/` 为链路验证用模拟文件，**不可直接下单**。
 - 成本为小批量估算，不含 PCB 与 SMT 加工费。
 
@@ -211,9 +229,11 @@ python -m wish2hw --verify-lcsc
 ## 目录结构
 
 ```
-wish2hw/          # 主包：parser/spec/design/lcsc/verify/backends/cli
+wish2hw/          # 主包：parser/spec/design/lcsc/router.js/verify/backends/cli
+  router.js       # 自研网格对齐布线器（纯函数，EDA 模板内联 + node 单测共用）
 tests/cases/      # 3 个案例定义（JSON）
 tests/run_cases.py
+tests/test_router.mjs   # 布线器几何单测（node，不启动 EDA）
 docs/目标验收表.md
 ```
 

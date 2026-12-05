@@ -54,6 +54,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--probe", action="store_true", help="仅探测 EDA 客户端与 CLI 状态")
     ap.add_argument("--verify-lcsc", action="store_true",
                     help="用真实器件库回查预置的立创编号表，确认编号与封装仍然对得上")
+    ap.add_argument("--route-mode", default="own", choices=["own", "auto"],
+                    help="own=自研网格对齐布线（默认）；auto=EDA 自动布线（仅对照实验）")
+    ap.add_argument("--stub", type=int, default=20,
+                    help="引脚逃逸段长度（原理图单位，会向下取到 5 的倍数，默认 20）")
     args = ap.parse_args(argv)
 
     if args.probe:
@@ -97,7 +101,8 @@ def main(argv: list[str] | None = None) -> int:
         if not ok:
             backend_note = msg
         else:
-            artifacts = backend.generate(spec, bom, out)
+            artifacts = backend.generate(spec, bom, out,
+                                         route_mode=args.route_mode, stub=args.stub)
     except BackendError as exc:
         backend_note = str(exc)
 
@@ -140,6 +145,15 @@ def main(argv: list[str] | None = None) -> int:
                 steps = ", ".join(artifacts.get("steps") or [])
                 print(f"EDA 工程：{artifacts.get('project_uuid')} · 原理图 {artifacts.get('schematic_uuid')}")
                 print(f"元件放置：{artifacts.get('placed_count')}/{artifacts.get('planned_count')} 成功（步骤 {steps}）")
+                lay = artifacts.get("layout") or {}
+                if lay.get("items"):
+                    print(f"布局装箱：{artifacts.get('symbols_resolved')}/"
+                          f"{artifacts.get('symbols_total')} 个元件取到符号真实尺寸，"
+                          f"用至 y={lay.get('rowsBottom')}（图纸高 {(lay.get('page') or {}).get('h')}）")
+                    for w in (artifacts.get("layout_warn") or [])[:4]:
+                        print(f"  ! 布局越界：{w}")
+                    if artifacts.get("symbol_geo_error"):
+                        print(f"  - 符号几何缺失：{artifacts['symbol_geo_error'][:160]}")
                 for f in (artifacts.get("placed_failed") or [])[:8]:
                     print(f"  - 未放置 {f['ref']}（{f['key']}）：{f['err']}")
                 for m in (artifacts.get("pkg_mismatch") or [])[:8]:
@@ -168,8 +182,27 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  ! 耐压未核实 {vv['ref']}（{vv.get('lcsc')} {vv.get('device')}）："
                           f"需 ≥{vv.get('need_v')}V，库里未标耐压")
                 if artifacts.get("wire_count") is not None:
-                    print(f"自动接线：{artifacts.get('net_rules_applied') or 0} 个引脚注入网络，"
-                          f"EDA 自动布线生成 {artifacts['wire_count']} 条导线")
+                    if artifacts.get("route_mode") == "own":
+                        rp = artifacts.get("route_plan") or {}
+                        print(f"自动接线：注入 {artifacts.get('net_rules_applied') or 0} 个引脚网络，"
+                              f"自研布线器 {artifacts.get('routes_added') or 0}/"
+                              f"{artifacts.get('routes_planned') or rp.get('routed') or 0} 条折线写入成功"
+                              f"（{rp.get('points') or 0} 个顶点，全部吸附 {rp.get('grid') or 5} 网格）")
+                        if rp.get("offGridPins"):
+                            print(f"  ! {rp['offGridPins']} 个引脚不在网格上，未参与布线")
+                        wog = artifacts.get("wires_off_grid")
+                        if wog is not None:
+                            print(f"  几何复核：读回 {artifacts.get('wire_ids') or 0} 条导线，"
+                                  f"网格外顶点 {wog} 个" + ("（全部在网格上）" if wog == 0 else "（异常）"))
+                        for sk in (rp.get("skipped") or [])[:6]:
+                            print(f"  - 跳过 {sk}")
+                        for ae in (artifacts.get("route_add_err") or [])[:4]:
+                            print(f"  ! 写入失败 {ae}")
+                        for gm in (artifacts.get("geo_missed") or [])[:4]:
+                            print(f"  - 取几何失败 {gm}")
+                    else:
+                        print(f"自动接线：{artifacts.get('net_rules_applied') or 0} 个引脚注入网络，"
+                              f"EDA 自动布线生成 {artifacts['wire_count']} 条导线")
                     want, got = artifacts.get("rule_nets") or [], artifacts.get("wire_nets") or []
                     missing = [n for n in want if n not in got]
                     print(f"网络覆盖：{len(got)}/{len(want)} 个网络有导线"
