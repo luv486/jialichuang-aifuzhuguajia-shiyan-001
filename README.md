@@ -116,6 +116,25 @@ python -m wish2hw "12V输入，3.3V/500mA稳压输出" --backend lceda \
 - 产物目录落 `bom_effective.json`（实际生效 BOM，去掉内部标记）和 `bom_override.json`
   （变更摘要），同一文件重跑结果一致，便于复现与审计。
 
+## 换器件的事实导出（AI 经验闭环第 1 环）
+
+换一颗规则层没见过的芯片时，先把它的**真实引脚/库字段**导成事实 JSON，
+作为 AI 提议"别名补丁 / 新器件归类"的输入。这一步只读器件库，不改工程、
+不画线、不碰在线生成链路，纯确定性：
+
+```bash
+python -m wish2hw --export-facts TPS563201 --out facts/tps563201.json
+python -m wish2hw --export-facts C116592     # 也可用立创编号；默认写到 out/
+```
+
+输出含逐脚归类、已知不接线脚（NC/内部 LDO/模式脚，带原因）、真正认不出的脚、
+拓扑判定证据、以及给 AI 的结构化 `proposalHints`。**真认不出的脚才会生成别名
+提议**，已知不接线脚被排除，避免 AI 把 SS 误并进 COMP。
+
+完整闭环（事实导出 → AI 提议 → 闸门验证 → 沉淀进代码）见
+`docs/AI经验闭环方案.md`。核心原则：**在线链路保持确定性，AI 只在离线经验
+生产线上提议；补丁进闸门通过后写回 `rules_infer.js` 与单测，才算记住。**
+
 ## 增量改版（G14：只重算受影响子图）
 
 已有工程改一句话，不必整板重画。用 `--revise-from` 指向上一次的产物目录：
@@ -323,11 +342,12 @@ python -m wish2hw --verify-lcsc
 ## 目录结构
 
 ```
-wish2hw/          # 主包：parser/spec/design/lcsc/bomfile/revise/router.js/rules_infer.js/verify/backends/cli
+wish2hw/          # 主包：parser/spec/design/lcsc/bomfile/revise/facts/router.js/rules_infer.js/verify/backends/cli
   router.js       # 自研网格对齐布线器（纯函数，EDA 模板内联 + node 单测共用）
-  rules_infer.js  # 规则推断层：模板外的电源芯片按引脚签名/库拓扑字段推断接线（纯函数）
+  rules_infer.js  # 规则推断层 + facts() 事实导出（纯函数，逐脚归类/AI 提议提示）
   bomfile.py      # 外部 BOM 覆盖：按位号换料（patch）/ 整份替换（replace），编号锁定
   revise.py       # 增量改版：需求差分 + 锁定约束 + 非公共网络子图闭包
+  facts.py        # 器件事实导出器：按型号/编号取件取几何，输出结构化事实 JSON
 tests/cases/      # 3 个案例定义（JSON，run_cases.py 只扫这里）
 tests/bom_tps54302.json      # 换料示例（TPS54302，不放在 cases/，避免被案例扫描误读）
 tests/bom_tps563201.json     # 换料示例（TPS563201，自举脚名 VBST 的全新器件）
@@ -337,7 +357,10 @@ tests/test_revise.py         # 增量改版单测（python，不启动 EDA）
 tests/test_lcsc_cap.py       # 高压电容编号与耐压降额单测（python，不启动 EDA）
 tests/test_router.mjs        # 布线器几何单测（node，不启动 EDA）
 tests/test_rules_infer.mjs   # 规则推断单测（node，喂真实引脚名，不启动 EDA）
+tests/test_facts.mjs         # 事实导出单测（node，逐脚归类/提议提示，不启动 EDA）
 docs/目标验收表.md
+docs/流程复验与优化方案.md
+docs/AI经验闭环方案.md
 ```
 
 ## 参赛信息

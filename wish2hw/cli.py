@@ -69,6 +69,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--probe", action="store_true", help="仅探测 EDA 客户端与 CLI 状态")
     ap.add_argument("--verify-lcsc", action="store_true",
                     help="用真实器件库回查预置的立创编号表，确认编号与封装仍然对得上")
+    ap.add_argument("--export-facts", metavar="型号或立创编号",
+                    help="导出一颗真实器件的事实 JSON（引脚/库字段/当前识别情况），作为 AI 提议的经验素材")
     ap.add_argument("--route-mode", default="own", choices=["own", "auto"],
                     help="own=自研网格对齐布线（默认）；auto=EDA 自动布线（仅对照实验）")
     ap.add_argument("--stub", type=int, default=20,
@@ -93,6 +95,39 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.probe:
         print(json.dumps(LcedaBackend().probe(), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.export_facts:
+        from .facts import export_facts
+        dest = args.out
+        if not str(dest).lower().endswith(".json"):
+            safe = "".join(c if c.isalnum() or c in "-_" else "_"
+                           for c in args.export_facts)
+            dest = str(Path(dest) / f"facts_{safe}.json")
+        try:
+            res = export_facts(args.export_facts, out_path=dest)
+        except BackendError as e:
+            print(f"事实导出失败：{e}")
+            return 1
+        if not res.get("ok"):
+            print(f"事实导出失败：{res.get('error') or '未知原因'}")
+            return 1
+        dev, facts = res["device"], res["facts"]
+        print(f"器件：{dev['name']}（{dev['lcsc'] or '无编号'}，{dev['package'] or '未知封装'}）"
+              f"  取件路径：{dev['route']}")
+        print(f"引脚：{facts['summary']['totalPins']} 脚，识别 "
+              f"{facts['summary']['recognizedPins']} 脚"
+              f"（{facts['summary']['coverage']:.0%}），未识别 "
+              f"{facts['summary']['unrecognizedCount']} 脚")
+        print(f"拓扑：{facts['role']['name'] or '认不出'} —— {facts['role']['evidence'] or '无证据'}")
+        if facts["proposalHints"]:
+            print(f"给 AI 的提议提示：{len(facts['proposalHints'])} 条"
+                  f"（{', '.join(h['type'] for h in facts['proposalHints'][:8])}）")
+        else:
+            print("给 AI 的提议提示：无（现有别名已覆盖全部引脚）")
+        print(f"事实文件：{res['written_to']}")
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
     if args.verify_lcsc:

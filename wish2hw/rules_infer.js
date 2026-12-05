@@ -330,7 +330,127 @@ var WISH2HW_INFER = (function () {
     return res;
   }
 
-  return { infer: infer, roleOf: roleOf, hit: hit, ALIAS: ALIAS, _norm: norm };
+  /* =========================================================================
+   * facts(meta)：AI 经验闭环的"事实导出"入口。
+   * -------------------------------------------------------------------------
+   * 纯函数、零 EDA 依赖。输入一份从真实器件库导出的 meta（引脚 + 库字段），
+   * 输出**逐脚的事实**：每个引脚被归到哪个功能组、哪些脚当前别名认不出、
+   * 拓扑判定靠的什么证据、以及给 AI 的结构化提议提示。
+   *
+   * 设计要点：这一层只陈述事实、不做任何接线决策，也不修改在线链路。
+   * AI 读这份 JSON 提议"别名补丁 / 新器件归类"，补丁进闸门（单测+真机+
+   * 电气自检）通过后才能写回 ALIAS 与 tests——经验因此变成可审计的代码。
+   * ======================================================================= */
+  function facts(meta) {
+    meta = meta || {};
+    var pins = meta.pins || [];
+    // 已知"如实标注、不接线"的脚：NC/内部 LDO/模式/频率/状态脚。
+    // 这些不是"别名没认出"，而是认得出、按设计就该悬空——不应生成 alias 提议，
+    // 否则 AI 会把 SS 误并进 COMP、VREG5 误并进 VIN，制造电气错误。
+    var KNOWN_UNUSED = /^(NC|DNC|RSVD|N\/C|VCC|VDD|LDO|VREG\d*|INTVCC|AAM|MODE|SYNC|SS|FREQ|RT|CLK|PG|PGOOD|FLAG)$/i;
+    var knownNote = function (nm) {
+      if (/^(NC|DNC|RSVD|N\/C)$/i.test(nm)) return '符号标注 NC，悬空';
+      if (/^(VCC|VDD|LDO|VREG\d*|INTVCC)$/i.test(nm)) return '内部 LDO 输出，需外挂旁路电容';
+      return '模式/频率/状态脚，按设计不接线';
+    };
+    var perPin = [];
+    var recognized = {};
+    var unrecognized = [];
+    var knownUnused = [];
+    for (var i = 0; i < pins.length; i++) {
+      var p = pins[i] || {};
+      var pn = String(p.pinNumber === undefined || p.pinNumber === null ? '' : p.pinNumber);
+      var nm = String(p.pinName === undefined || p.pinName === null ? '' : p.pinName);
+      var group = null;
+      for (var k in ALIAS) {
+        if (hit(nm, k)) { group = k; break; }
+      }
+      var row = { pinNumber: pn, pinName: nm, group: group };
+      if (group) {
+        recognized[group] = (recognized[group] || []).concat([{ pinNumber: pn, pinName: nm }]);
+      } else if (KNOWN_UNUSED.test(nm)) {
+        row.status = 'known-unused';
+        row.note = knownNote(nm);
+        knownUnused.push({ pinNumber: pn, pinName: nm, note: row.note });
+      } else {
+        row.status = 'unrecognized';
+        unrecognized.push({ pinNumber: pn, pinName: nm });
+      }
+      perPin.push(row);
+    }
+
+    var d = roleOf(meta);
+    var groups = d.groups || groupsOf(pins);
+
+    // 给 AI 的提议提示：把"哪些脚没认出"翻译成结构化任务，而不是让模型自由发挥。
+    // 每条提示都带引脚真实名字，AI 据此提议把哪个别名加进哪个功能组。
+    var hints = [];
+    if (!d.role) {
+      hints.push({
+        type: 'topology',
+        reason: d.evidence,
+        ask: '该器件拓扑认不出。提议 Function/Topology/Description 的关键字归类，' +
+             '或说明为何必须人工指定 --topology'
+      });
+    }
+    for (var u = 0; u < unrecognized.length; u++) {
+      var up = unrecognized[u];
+      var nm2 = up.pinName;
+      // NC / 电源内部脚 / 模式脚：这些是"如实标注"类，不需要补别名
+      if (/^(NC|DNC|RSVD|N\/C)$/i.test(nm2)) continue;
+      hints.push({
+        type: 'alias',
+        pinName: nm2,
+        pinNumber: up.pinNumber,
+        ask: '引脚 ' + nm2 + ' 未被任何功能组识别。若它属于 ' +
+             'VIN/GND/SW/FB/EN/BST/COMP/VOUT 之一，提议把别名加入对应组；' +
+             '若是器件特有脚（内部 LDO/模式/状态），说明应继续保持未接线'
+      });
+    }
+
+    return {
+      identity: {
+        part: String(meta.part || ''),
+        name: String(meta.name || ''),
+        lcsc: String(meta.lcsc || ''),
+        package: String(meta.package || ''),
+        manufacturerPart: String(meta.manufacturerPart || '')
+      },
+      library: {
+        function: String(meta.function || ''),
+        topology: String(meta.topology || ''),
+        description: String(meta.desc || '')
+      },
+      pins: perPin,
+      recognized: recognized,
+      unrecognizedPins: unrecognized,
+      knownUnusedPins: knownUnused,
+      role: { name: d.role, evidence: d.evidence, strong: !!d.strong },
+      summary: {
+        totalPins: pins.length,
+        recognizedPins: Object.keys(recognized).reduce(function (n, k) {
+          return n + recognized[k].length;
+        }, 0),
+        knownUnusedCount: knownUnused.length,
+        unrecognizedCount: unrecognized.length,
+        // 覆盖率 = 已归类 + 已知不接线（都算"已解释"），只剩真陌生脚算缺口
+        coverage: pins.length ? (pins.length - unrecognized.length) / pins.length : 0
+      },
+      proposalHints: hints,
+      // 单颗器件自身的判定快照。注意：整机能否成板还取决于外围件（L1/C_BST 等），
+      // 那是 BOM 级别的事；这里只陈述"这颗芯片的引脚能支撑什么角色"。
+      verdict: {
+        roleDetected: !!d.role,
+        role: d.role,
+        hasSwitchPin: groups.SW.length > 0,
+        hasBootstrapPin: groups.BST.length > 0,
+        hasFeedbackPin: groups.FB.length > 0,
+        powerPinCount: groups.VIN.length + groups.GND.length
+      }
+    };
+  }
+
+  return { infer: infer, roleOf: roleOf, hit: hit, ALIAS: ALIAS, _norm: norm, facts: facts };
 })();
 
 if (typeof module !== 'undefined' && module.exports) module.exports = WISH2HW_INFER;
