@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import lcsc
 from .backends import BackendError, LcedaBackend, MockBackend
+from .bomfile import BomFileError, apply_bom_file, finalize_bom, load_bom_file
 from .design import bom_total_cost, build_bom, make_plan
 from .parser import parse_wish
 from .verify import run_checks
@@ -82,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="修一个已存在的 EDA 工程（配 --repair-only）：按同一套规则复核引脚网络，错接就删了重画")
     ap.add_argument("--repair-only", action="store_true",
                     help="只做复核与自愈，不新建工程、不动元件（需要 --project 与需求文本）")
+    ap.add_argument("--bom", metavar="FILE.json",
+                    help="外部 BOM 覆盖文件：按位号换料（patch）或整份替换（replace），让换料可复现")
     args = ap.parse_args(argv)
 
     if args.probe:
@@ -106,6 +109,16 @@ def main(argv: list[str] | None = None) -> int:
 
     spec = parse_wish(args.wish)
     bom = build_bom(spec)
+
+    # 外部 BOM 覆盖：必须在校验和后端生成之前，保证后续全部基于生效 BOM
+    bom_note: dict[str, Any] | None = None
+    if args.bom:
+        try:
+            bom, bom_note = apply_bom_file(bom, load_bom_file(args.bom))
+        except BomFileError as exc:
+            print(f"BOM 文件错误：{exc}")
+            return 2
+
     plan = make_plan(spec)
     report = run_checks(spec, bom)
 
@@ -116,6 +129,12 @@ def main(argv: list[str] | None = None) -> int:
     _write_plan_md(spec, plan, out / "plan.md")
     _write_bom_csv(bom, out / "bom.csv")
     (out / "checks.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 实际生效的 BOM（含外部覆盖后的立创编号）——复现用的权威快照
+    (out / "bom_effective.json").write_text(
+        json.dumps(finalize_bom(bom), ensure_ascii=False, indent=2), encoding="utf-8")
+    if bom_note:
+        (out / "bom_override.json").write_text(
+            json.dumps(bom_note, ensure_ascii=False, indent=2), encoding="utf-8")
 
     backend = MockBackend() if args.backend == "mock" else LcedaBackend()
     artifacts = None
@@ -148,6 +167,7 @@ def main(argv: list[str] | None = None) -> int:
         "bom_total_cost_cny": bom_total_cost(bom),
         "lcsc_coverage": cov,
         "checks": report,
+        "bom_override": bom_note,
         "artifacts": artifacts,
         "backend_note": backend_note,
         "out_dir": str(out.resolve()),
@@ -175,7 +195,15 @@ def main(argv: list[str] | None = None) -> int:
               f"输入={spec.power.input_voltage_v}V 输出={spec.power.output_voltage_v or '—'}V "
               f"置信度={spec.confidence}")
         print(f"选型：{len(bom)} 项，BOM 估算 ¥{bom_total_cost(bom):.2f}")
+        if bom_note:
+            print(f"外部 BOM：{bom_note['mode']} 模式"
+                  + (f"（{bom_note['note']}）" if bom_note["note"] else ""))
+            for ch in bom_note["changed"]:
+                print(f"  · {ch}")
+            if bom_note["locked_lcsc"]:
+                print(f"  · 保留外部立创编号：{', '.join(bom_note['locked_lcsc'])}（未被内置表覆盖）")
         print(f"立创编号：{cov['exact']}/{cov['total']} 项已定编号"
+              + (f"，{cov['by_external']} 项来自外部 BOM" if cov["by_external"] else "")
               + (f"，{cov['by_part_number']} 项按料号精确匹配" if cov["by_part_number"] else "")
               + (f"，{cov['unresolved']} 项待运行时解析" if cov["unresolved"] else ""))
         for b in bom:
@@ -186,7 +214,7 @@ def main(argv: list[str] | None = None) -> int:
         for c in report["checks"]:
             if not c["passed"]:
                 print(f"  - [{c['level']}] {c['rule']}: {c['detail']}")
-        print(f"产物：{out.resolve()}（spec.json / bom.csv / checks.json / plan.md）")
+        print(f"产物：{out.resolve()}（spec.json / bom.csv / checks.json / plan.md / bom_effective.json）")
         if artifacts and args.repair_only:
             # 修已有工程的报告：只有复核与自愈，没有放置/布线那些步骤
             pc = artifacts.get("pin_check") or {}

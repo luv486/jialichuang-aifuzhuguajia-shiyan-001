@@ -219,9 +219,21 @@ def resolve(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def annotate(bom: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """就地给 BOM 每行补上立创定位信息（不改变原有字段语义）。"""
+    """就地给 BOM 每行补上立创定位信息（不改变原有字段语义）。
+
+    外部 BOM 覆盖（bomfile）显式指定的字段记在 ``_locked`` 里，属于用户决定：
+    立创编号推导不得用内置表把它们冲掉（换料时 C 编号被覆盖 = 换错料）。
+    """
     for b in bom:
-        b.update(resolve(b))
+        resolved = resolve(b)
+        locked = set(b.get("_locked") or [])
+        for key, val in resolved.items():
+            if key not in locked:
+                b[key] = val
+        # 若用户锁定了立创编号，把推导来源如实标成外部指定，便于审计
+        if "lcsc" in locked:
+            b["lcsc_via"] = "external"
+            b["lcsc_note"] = "外部 BOM 显式指定，未经内置表核验"
     return bom
 
 
@@ -230,8 +242,10 @@ def coverage(bom: list[dict[str, Any]]) -> dict[str, int]:
     total = len(bom)
     by_table = sum(1 for b in bom if b.get("lcsc_via") in ("table", "led"))
     by_pn = sum(1 for b in bom if b.get("lcsc_via") == "pn")
-    return {"total": total, "exact": by_table, "by_part_number": by_pn,
-            "unresolved": total - by_table - by_pn}
+    by_ext = sum(1 for b in bom if b.get("lcsc_via") == "external")
+    return {"total": total, "exact": by_table + by_ext, "by_part_number": by_pn,
+            "by_external": by_ext,
+            "unresolved": total - by_table - by_pn - by_ext}
 
 
 # --------------------------------------------------------------------------

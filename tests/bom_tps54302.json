@@ -1,0 +1,12 @@
+{
+  "mode": "patch",
+  "note": "降压主芯片 MP1584EN → TPS54302DDCR（SOT-23-6 / C316459），外围件不动",
+  "overrides": {
+    "U1": {
+      "value": "TPS54302DDCR",
+      "part": "TPS54302DDCR 同步降压",
+      "package": "TSOT-23-6",
+      "lcsc": "C316459"
+    }
+  }
+}

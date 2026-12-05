@@ -71,6 +71,51 @@ out/caseXX/
 └── manufacturing/       # 模拟网表 / Gerber / 钻孔 / 坐标文件
 ```
 
+## 用外部 BOM 换料（可复现）
+
+换一颗主芯片不必改代码，也不用 monkeypatch：写一个 JSON 文件描述改动，`--bom` 读入即可。
+典型场景是降压板把 MP1584EN 换成 TPS54302DDCR（现成示例 `tests/bom_tps54302.json`）：
+
+```bash
+python -m wish2hw "12V输入，3.3V/500mA稳压输出" --backend lceda \
+  --out out/swap_tps54302 --bom tests/bom_tps54302.json
+```
+
+两种模式：
+
+- **patch（默认）**：按位号覆盖默认 BOM 的某些字段，外围件原样保留。适合换料。
+
+```json
+{
+  "mode": "patch",
+  "note": "降压主芯片换成 TPS54302DDCR",
+  "overrides": {
+    "U1": {"value": "TPS54302DDCR", "part": "TPS54302DDCR 同步降压",
+           "package": "TSOT-23-6", "lcsc": "C316459"}
+  },
+  "remove": ["R_COMP"],
+  "add": [{"ref": "C_NEW", "value": "100nF", "part": "CAP 100nF/16V",
+           "package": "0402", "kind": "capacitor", "rated_v": 16.0, "unit_price": 0.02}]
+}
+```
+
+- **replace**：整份 BOM 由 `items` 数组给出，不再使用默认选型。
+
+```json
+{"mode": "replace", "items": [
+  {"ref": "U1", "value": "TPS54302DDCR", "part": "TPS54302DDCR", "package": "TSOT-23-6",
+   "kind": "ic", "qty": 1, "unit_price": 1.2, "lcsc": "C316459"}
+]}
+```
+
+关键行为（都已单测覆盖）：
+
+- 文件里显式写的 `lcsc` 是用户决定，**不会被内置编号表覆盖**，来源标记为 `external`；
+  换料后立创编号仍是你指定的那个，不是被"纠正"回原型号。
+- 位号写错、字段名拼错、缺必填字段都会**明确报错并列出可选值**，不静默无效。
+- 产物目录落 `bom_effective.json`（实际生效 BOM，去掉内部标记）和 `bom_override.json`
+  （变更摘要），同一文件重跑结果一致，便于复现与审计。
+
 ## 架构
 
 ```
@@ -246,11 +291,14 @@ python -m wish2hw --verify-lcsc
 ## 目录结构
 
 ```
-wish2hw/          # 主包：parser/spec/design/lcsc/router.js/rules_infer.js/verify/backends/cli
+wish2hw/          # 主包：parser/spec/design/lcsc/bomfile/router.js/rules_infer.js/verify/backends/cli
   router.js       # 自研网格对齐布线器（纯函数，EDA 模板内联 + node 单测共用）
   rules_infer.js  # 规则推断层：模板外的电源芯片按引脚签名/库拓扑字段推断接线（纯函数）
-tests/cases/      # 3 个案例定义（JSON）
+  bomfile.py      # 外部 BOM 覆盖：按位号换料（patch）/ 整份替换（replace），编号锁定
+tests/cases/      # 3 个案例定义（JSON，run_cases.py 只扫这里）
+tests/bom_tps54302.json      # 换料示例（不放在 cases/，避免被案例扫描误读）
 tests/run_cases.py
+tests/test_bomfile.py        # 外部 BOM 单测（python，不启动 EDA）
 tests/test_router.mjs        # 布线器几何单测（node，不启动 EDA）
 tests/test_rules_infer.mjs   # 规则推断单测（node，喂真实引脚名，不启动 EDA）
 docs/目标验收表.md
