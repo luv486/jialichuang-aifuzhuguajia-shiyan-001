@@ -80,11 +80,13 @@ out/caseXX/
 DesignSpec           统一的中间表示（板型/功能/接口/电源/约束）
    │
    ├─ design.py      make_plan() 任务 DAG；build_bom() 选型 + 理由
-   │                    └─ e24_nearest() 参数反算并吸附 E24 档位
+   │                    ├─ e24_nearest() 参数反算并吸附 E24 档位
+   │                    └─ lcsc.annotate() 每行补立创编号 / 料号
+   ├─ lcsc.py        立创编号定位：值→料号推导、已核验编号表、真实库复验
    ├─ verify.py      10 条电气/可制造性规则，输出证据数值
    └─ backends.py    后端可插拔
                         ├─ MockBackend   离线，产出结构化模拟制造文件
-                        └─ LcedaBackend  真实驱动 EDA CLI（建工程/建原理图/落盘）
+                        └─ LcedaBackend  真实驱动 EDA CLI（建工程/放元件/接线/DRC/导出 BOM）
 ```
 
 设计要点：
@@ -117,8 +119,11 @@ DesignSpec           统一的中间表示（板型/功能/接口/电源/约束�
 # 探测客户端、版本与 CLI 就绪状态
 python -m wish2hw --probe
 
-# 真实驱动 EDA：建工程 → 找原理图 → 激活图页 → 放元件 → DRC → 导出 BOM
+# 真实驱动 EDA：建工程 → 找原理图 → 激活图页 → 按立创编号放元件 → 自动接线 → DRC → 导出 BOM
 python -m wish2hw "锂电池供电的555呼吸灯板，Type-C充电，周期2秒" --backend lceda --out out/eda
+
+# 复验预置的立创编号表（用真实器件库回查编号/封装是否还对得上）
+python -m wish2hw --verify-lcsc
 ```
 
 一次真实运行的实际回报（非示意，2026-12-05 实测）：
@@ -127,17 +132,25 @@ python -m wish2hw "锂电池供电的555呼吸灯板，Type-C充电，周期2秒
 {
   "backend": "lceda",
   "simulated": false,
-  "project_uuid": "c163ba3275ed46198986905a514784bc",
-  "schematic_uuid": "79516c3b72dffae3",
+  "project_uuid": "3b607e1d23824ecb96d18b74acbe3ba3",
+  "schematic_uuid": "e27c7f97b4f3d8a6",
   "steps": ["createProject", "writeArtifacts", "openProject", "findSchematic",
-            "openPage", "placeComponents", "schDrc", "getBomFile"],
+            "openPage", "placeComponents", "injectNetlist", "autoRouting",
+            "schDrc", "getBomFile"],
   "placed_count": 15,
   "planned_count": 15,
-  "eda_bom": { "name": "wish2hw_bom.csv", "size": 1742 }
+  "route_stats": { "lcsc": 15 },
+  "net_rules_applied": 42,
+  "wire_count": 10,
+  "wire_nets": ["VBAT", "GND", "VBUS", "CC_1", "CC_2", "TIMING",
+                "DISCH", "OUT_A", "LED_A", "PROG"],
+  "drc": { "passed": true, "total": 10,
+           "tally": { "fatalError": 0, "error": 0, "warn": 10, "other": 0 } },
+  "eda_bom": { "name": "wish2hw_bom.csv", "size": 1852 }
 }
 ```
 
-关键变化：**15/15 元件全部落入原理图**，位号由 EDA 自动分配；`getBomFile` 从"空"变成 **1742 字节真实内容**。
+关键结果：**15/15 元件按立创 C 编号精确取件并落地**，位号由 EDA 自动分配；**42 个引脚注入网表，EDA 自动布线生成 10 条导线，10/10 网络全部连通**；DRC **0 fatal / 0 error / 10 warning**；`getBomFile` 输出 **1852 字节真实内容**。
 
 调用链（全部为编辑器内真实 API）：
 
@@ -149,12 +162,15 @@ python -m wish2hw "锂电池供电的555呼吸灯板，Type-C充电，周期2秒
 | 打开工程 | `eda.dmt_Project.openProject(uuid)` + `waitForReady()` | 未打开工程时原理图接口无上下文 |
 | 找原理图 | `eda.dmt_Schematic.getAllSchematicsInfo()` **轮询** | 工程创建后原理图异步出现，立即查为空 |
 | 激活图页 | `eda.dmt_EditorControl.openDocument(图页UUID, splitScreenId)` + `waitForDocumentReady` | **必须传图页 UUID**；`splitScreenId` 取自 `getSplitScreenTree().id` |
-| 搜器件 | `eda.lib_Device.search(词, 系统库UUID, …)` + **重试** | 库索引冷启动约 3–4 秒，就绪标志早于索引可用 |
+| 按编号取件 | `eda.lib_Device.getByLcscIds([C编号], 系统库UUID, true)` | 唯一标识取件；官方注明**不依赖库索引就绪**，冷启动可用 |
+| 按料号取件 | `eda.lib_Device.search(<精确料号>)` | 如 `0402WGF6202TCE` 唯一命中 62kΩ 0402，覆盖任意算出的阻值 |
 | 放元件 | `eda.sch_SourcePrimitiveComponent.add({…})` | 源数据层，不依赖界面渲染；返回 `{primitiveId, designator}` |
-| 连线 | `eda.sch_SourcePrimitiveWire.add({line, net})` | 接口已验证可用，但需引脚坐标（见限制） |
-| 原理图 DRC | `eda.sch_Drc.check(true, false, false)` | 返回布尔，语义待确认 |
+| 注入网表 | `eda.sch_Netlist.getNetlist/setNetlist('JLCEDA', json, 'Wire')` | 改 `pinInfoMap[pin].net`；枚举传 `'Wire'` 不是 `'WIRE'` |
+| 自动接线 | `eda.sch_Document.autoRouting()` | 由 EDA 自己算带避让折点的走线，不用猜引脚坐标 |
+| 刷新 | `eda.sch_Document.save()` + `waitForAllDocsConsistent()` | 不刷新则网表读到旧缓存（新元件不在、net 全空） |
+| 原理图 DRC | `eda.sch_Drc.check(true, false, true)` | `includeVerboseError=true` 返回条目数组，自行按 `type` 归类 |
 | 工件落盘 | `eda.sys_FileSystem.saveFileToFileSystem(目录, Blob, 文件名)` | 正斜杠路径；须在建工程前调用 |
-| 导出 BOM | `eda.sch_ManufactureData.getBomFile(名, 'csv')` | **元件落地后才有内容**（实测 15 元件 → 1742 字节） |
+| 导出 BOM | `eda.sch_ManufactureData.getBomFile(名, 'csv')` | **元件落地后才有内容** |
 | 关闭会话 | `lceda-pro session close --session <id> --destroy` | 避免无界面进程堆积 |
 
 ### 踩过的坑（均为实测结论，写进代码注释）
@@ -169,14 +185,21 @@ python -m wish2hw "锂电池供电的555呼吸灯板，Type-C充电，周期2秒
 8. **必须激活图页才能放置**：不调 `openDocument` 会报 `原理图不存在` 或"请先调用 openDocument 激活目标图页"。且 `openDocument` 要传**图页 UUID**（来自 `getAllSchematicsInfo()[i].page[0].uuid`），传原理图 UUID 会拿不到就绪状态。
 9. **原理图是异步出现的**：建工程后立刻 `getAllSchematicsInfo()` 得到 `[]`，需轮询（实测 1–2 次、约 1.4 秒）。
 10. **`createSchematic(boardName)` 传具体板名会返回 `null`**：不传参才成功。
+11. **器件模糊搜索的排序完全不可用于选型**：搜 `5.1k` 前 50 条全是通孔大功率电阻，搜 `10k` 会命中 BGA 芯片和电位器，搜 `LED` 会命中数码管。只靠名字+封装二次筛选只能"尽量对"，必然错配。**解法是改用立创 C 编号**（见下条），不要跟排序较劲。
+12. **`searchByProperties({partNumber})` 是坏的**：该版本稳定返回空数组（属性过滤退化）。但 `search(<精确料号>)` 反而唯一命中 —— 所以"值 → JLC 料号 → 精确搜索"是可行路径，而"属性精确检索"不可行。
+13. **`getByLcscIds` 返回的对象缺点位**：`footprintName` 为空、`footprint.name` 为空串，封装信息只能从 `otherProperty["Supplier Footprint"]` 读；`Value` / `Voltage Rating` 同理。
+14. **网表里的引脚名不等于数据手册**：同一颗 NE555，`C504549` 写 `RESET`，`C7593` 写 `RST`。LED（`NCD0805R1`）的引脚名是符号 `+` / `-`，名字匹配会退化成空串，只能按**引脚号**定位。规则里要支持别名与 `#引脚号` 两种写法。
+15. **元件必须落在图纸内**：A4 横向约 1169×826 单位，坐标超界会被 DRC 判 `OBJECTOUTSIDESHEET`。但间距也不能太小 —— 5×3 / 220×160 时 Type-C 16P 这类宽体件互相重叠，`autoRouting` 直接生成 0 条导线。实测 4 列 / 270×165 是从"全连通"倒推出来的可用值。
+16. **`sch_Drc.check` 的 `strict=true` 把 warning 也算不通过**：所以"只有 warning 却返回 false"是设计如此。要区分真错误，必须传 `includeVerboseError=true` 拿条目数组。
 
 ## 已知限制
 
 - 解析器为规则实现，覆盖常见电源/定时/传感器场景；未覆盖的表述会进入 `unknown_terms`，不臆造。
 - 目前只做"直流电源 + 定时 + 数字外设"类板卡，不含射频、电机驱动、高压隔离。
-- **工程、原理图、元件均为 EDA 真实对象**，元件 15/15 落地，EDA 侧可导出真实 BOM。
-- **自动连线尚未实现**：`getAllPinsByPrimitiveId` 在 headless 下返回 `undefined`，拿不到引脚锚点坐标。不猜坐标硬连（会把错误网络短接），代码中 `wires` 留空并如实标注。
-- **原理图 DRC 返回值语义未确认**：稳定返回 `false`，未确认是"无违规"还是"未执行"，因此暂不宣称"DRC 通过"。
+- **工程、原理图、元件均为 EDA 真实对象**：15/15 元件按立创编号精确取件，EDA 侧可导出真实 BOM。
+- **自动接线靠"注入网表 + EDA 自动布线"**，不自算引脚坐标：实测 42 引脚 → 10 网络 10 条导线全连通。接线规则目前按「555 呼吸灯」这一板型固化（`_net_rules`），扩展板型需按同样的表追加分支 —— 这是当前最大的能力边界。
+- **立创编号覆盖以本机实测为准**：23 条预置编号全部回查通过，`--verify-lcsc` 可随时复验；未预置的器件会退到「料号 → 值+封装+耐压 → 名称模糊」，并在结果里如实标注用了哪条路径。
+- **DRC 只判读不修复**：能区分 fatal/error/warning，但不会自动改图；当前板型典型警告是 `NETOBJECTONGRID`（走线端点不在网格上），由 EDA 自动布线产生。
 - 尚未转 PCB 与导出真实 Gerber；`mock` 后端的 `manufacturing/` 为链路验证用模拟文件，**不可直接下单**。
 - 成本为小批量估算，不含 PCB 与 SMT 加工费。
 
@@ -184,7 +207,7 @@ python -m wish2hw "锂电池供电的555呼吸灯板，Type-C充电，周期2秒
 ## 目录结构
 
 ```
-wish2hw/          # 主包：parser/spec/design/verify/backends/cli
+wish2hw/          # 主包：parser/spec/design/lcsc/verify/backends/cli
 tests/cases/      # 3 个案例定义（JSON）
 tests/run_cases.py
 docs/目标验收表.md

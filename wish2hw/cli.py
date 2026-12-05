@@ -13,6 +13,7 @@ import json
 import sys
 from pathlib import Path
 
+from . import lcsc
 from .backends import BackendError, LcedaBackend, MockBackend
 from .design import bom_total_cost, build_bom, make_plan
 from .parser import parse_wish
@@ -22,12 +23,13 @@ from .verify import run_checks
 def _write_bom_csv(bom, path: Path):
     with path.open("w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
-        w.writerow(["序号", "位号", "型号/值", "器件", "封装", "数量", "单价(元)", "小计(元)", "选型理由"])
+        w.writerow(["序号", "位号", "型号/值", "器件", "封装", "立创编号",
+                    "数量", "单价(元)", "小计(元)", "选型理由"])
         for b in bom:
             w.writerow([b["idx"], b["ref"], b["value"], b["part"], b["package"],
-                        b["qty"], f"{b['unit_price']:.2f}",
+                        b.get("lcsc") or "", b["qty"], f"{b['unit_price']:.2f}",
                         f"{b['unit_price']*b['qty']:.2f}", b.get("reason", "")])
-        w.writerow(["", "", "合计", "", "", "", "", f"{bom_total_cost(bom):.2f}", ""])
+        w.writerow(["", "", "合计", "", "", "", "", "", f"{bom_total_cost(bom):.2f}", ""])
 
 
 def _write_plan_md(spec, plan, path: Path):
@@ -50,11 +52,26 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--backend", default="mock", choices=["mock", "lceda"], help="EDA 后端")
     ap.add_argument("--json", action="store_true", help="打印完整 JSON 结果")
     ap.add_argument("--probe", action="store_true", help="仅探测 EDA 客户端与 CLI 状态")
+    ap.add_argument("--verify-lcsc", action="store_true",
+                    help="用真实器件库回查预置的立创编号表，确认编号与封装仍然对得上")
     args = ap.parse_args(argv)
 
     if args.probe:
         print(json.dumps(LcedaBackend().probe(), ensure_ascii=False, indent=2))
         return 0
+
+    if args.verify_lcsc:
+        res = lcsc.verify()
+        if not res.get("ok"):
+            if res.get("reason"):
+                print(f"无法复验：{res['reason']}")
+                return 2
+        print(f"复验 {res.get('checked', 0)} 条立创编号："
+              f"{'全部通过' if res.get('ok') else '存在不符'}")
+        for bad in res.get("failed") or []:
+            detail = bad.get("value_diff") or bad.get("err") or f"命中 {bad.get('n')} 条"
+            print(f"  ! {bad.get('lcsc')}（{bad.get('pn')}）：{detail}")
+        return 0 if res.get("ok") else 1
 
     if not args.wish:
         ap.error("缺少需求文本，例如：python -m wish2hw \"锂电池供电的555呼吸灯板\"")
@@ -85,9 +102,11 @@ def main(argv: list[str] | None = None) -> int:
         backend_note = str(exc)
 
     summary = report["summary"]
+    cov = lcsc.coverage(bom)
     result = {
         "spec": spec.to_dict(),
         "bom_total_cost_cny": bom_total_cost(bom),
+        "lcsc_coverage": cov,
         "checks": report,
         "artifacts": artifacts,
         "backend_note": backend_note,
@@ -102,6 +121,12 @@ def main(argv: list[str] | None = None) -> int:
               f"输入={spec.power.input_voltage_v}V 输出={spec.power.output_voltage_v or '—'}V "
               f"置信度={spec.confidence}")
         print(f"选型：{len(bom)} 项，BOM 估算 ¥{bom_total_cost(bom):.2f}")
+        print(f"立创编号：{cov['exact']}/{cov['total']} 项已定编号"
+              + (f"，{cov['by_part_number']} 项按料号精确匹配" if cov["by_part_number"] else "")
+              + (f"，{cov['unresolved']} 项待运行时解析" if cov["unresolved"] else ""))
+        for b in bom:
+            tag = b.get("lcsc") or (f"料号 {b['lcsc_pn']}" if b.get("lcsc_pn") else "运行时解析")
+            print(f"  {b['ref']:<8} {b['value']:<10} {str(b['package']):<8} {tag}")
         print(f"校验：{summary['verdict']}（通过 {summary['passed']}/{summary['total']}，"
               f"错误 {summary['errors']}，警告 {summary['warnings']}）")
         for c in report["checks"]:
@@ -117,11 +142,57 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"元件放置：{artifacts.get('placed_count')}/{artifacts.get('planned_count')} 成功（步骤 {steps}）")
                 for f in (artifacts.get("placed_failed") or [])[:8]:
                     print(f"  - 未放置 {f['ref']}（{f['key']}）：{f['err']}")
+                for m in (artifacts.get("pkg_mismatch") or [])[:8]:
+                    print(f"  ! 封装不符 {m['ref']}（搜 {m['key']}）："
+                          f"期望 {m['expected']}，实得 {m['footprint']}")
+                rs = artifacts.get("route_stats") or {}
+                if rs:
+                    label = {"lcsc": "按立创编号", "partNumber": "按料号",
+                             "value+package": "按值+封装+耐压", "keyword": "按名称模糊"}
+                    print("立创定位：" + "，".join(
+                        f"{label.get(k, k)} {v} 项" for k, v in rs.items()))
+                resolved = artifacts.get("lcsc_resolved") or []
+                if resolved:
+                    (out / "bom_lcsc.json").write_text(
+                        json.dumps(resolved, ensure_ascii=False, indent=2), encoding="utf-8")
+                    for r in resolved[:12]:
+                        flag = "" if r.get("pkg_matched") is not False else "  ! 封装待确认"
+                        print(f"  {r['ref']:<8} {str(r.get('lcsc') or '—'):<12} "
+                              f"{str(r.get('device')):<34} {str(r.get('footprint') or ''):<16}"
+                              f"{r.get('part_class') or ''}{flag}")
+                for mm in (artifacts.get("lcsc_mismatch") or [])[:5]:
+                    print(f"  ! 编号回查不一致：{mm}")
+                for mm in (artifacts.get("lcsc_param_miss") or [])[:5]:
+                    print(f"  ! 编号参数不合规已跳过：{mm}")
+                for vv in (artifacts.get("voltage_unverified") or [])[:6]:
+                    print(f"  ! 耐压未核实 {vv['ref']}（{vv.get('lcsc')} {vv.get('device')}）："
+                          f"需 ≥{vv.get('need_v')}V，库里未标耐压")
+                if artifacts.get("wire_count") is not None:
+                    print(f"自动接线：{artifacts.get('net_rules_applied') or 0} 个引脚注入网络，"
+                          f"EDA 自动布线生成 {artifacts['wire_count']} 条导线")
+                    want, got = artifacts.get("rule_nets") or [], artifacts.get("wire_nets") or []
+                    missing = [n for n in want if n not in got]
+                    print(f"网络覆盖：{len(got)}/{len(want)} 个网络有导线"
+                          + (f"，缺 {', '.join(missing)}" if missing else "，全部连通"))
+                    for miss in (artifacts.get("net_rules_missed") or [])[:6]:
+                        print(f"  - 未接入 {miss}")
+                    if artifacts.get("auto_route_error"):
+                        print(f"  ! 自动布线报错：{artifacts['auto_route_error']}")
                 if artifacts.get("eda_bom"):
                     b = artifacts["eda_bom"]
                     print(f"EDA 导出 BOM：{b.get('name')}，{b.get('size')} 字节（真实内容）")
                 if artifacts.get("drc") is not None:
-                    print(f"原理图 DRC 返回：{artifacts['drc']}")
+                    d = artifacts["drc"]
+                    if isinstance(d, dict) and "tally" in d:
+                        t = d["tally"]
+                        verdict = "通过" if d.get("passed") else "有硬错误"
+                        print(f"原理图 DRC：{verdict}（共 {d.get('total')} 条："
+                              f"fatal {t.get('fatalError')} / error {t.get('error')} / "
+                              f"warn {t.get('warn')} / 其他 {t.get('other')}）")
+                        for s in (d.get("samples") or [])[:4]:
+                            print(f"  - [{s['type']}] {s.get('rule') or ''} {s.get('desc') or ''}")
+                    else:
+                        print(f"原理图 DRC 返回：{d}")
         if backend_note:
             print(f"后端提示：{backend_note}")
 

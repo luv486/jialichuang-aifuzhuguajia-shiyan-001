@@ -126,6 +126,8 @@ class MockBackend:
 _JS_TEMPLATE = r"""const CFG = %CONFIG%;
 const out = { steps: [], stage: 'init' };
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+// 接口返回值可能是 {ok, value} 信封，也可能直接是值；统一在这里剥一层
+const peelVal = (r) => (r && typeof r === 'object' && 'value' in r && 'ok' in r) ? r.value : r;
 
 // 刚打开的无界面会话里，用户上下文可能尚未就绪（createProject 会读 username）。
 // 先轮询读接口做预热，最多等 ~24s；预热失败不直接判死，交给 createProject 的重试兜底。
@@ -217,68 +219,349 @@ try {
     }
   } catch (e) { out.openPageErr = String((e && e.message) || e).slice(0, 200); }
 
-  // 器件搜索的候选优选：先精确同名，再前缀匹配，最后退回第一条。
-  const pickBest = (arr, key) => {
+  // --- 器件定位：立创编号 > 料号 > 值+封装+耐压 > 名称模糊 -------------------
+  // 实测（v4.1.126）库里 search 的排序对选型极不友好：搜 "5.1k" 前 50 条全是通孔大功率电阻，
+  // 搜 "10k" 会命中 BGA 芯片，搜 "LED" 会命中数码管。只靠名字+封装二次筛选只能"尽量对"。
+  // 立创 C 编号是唯一标识，按编号取件才是确定性的；getByLcscIds 官方明确说明不依赖库索引
+  // 就绪状态，正好绕开冷启动。无编号时退到 JLC 料号（0402WGF6202TCE 这类精确词可唯一命中），
+  // 再退「值+封装+耐压」三重约束，最后才用名称模糊并如实标注 pkg_matched=false。
+  const normCode = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const normVal = (s) => String(s || '').toUpperCase().replace(/Ω|OHM/g, '').replace(/\s/g, '');
+  const parseVolt = (s) => {
+    const m = String(s || '').match(/([0-9]+(?:\.[0-9]+)?)\s*V/i);
+    return m ? parseFloat(m[1]) : null;
+  };
+  // 很多贴片电容把耐压编进料号（C1206X5R107K6R3NT 的 6R3 就是 6.3V）。
+  // 属性里没标耐压时用它兜底，否则 6.3V 的件会被当成"耐压未知"放过，放到 12V 轨上是真会炸。
+  const voltFromName = (s) => {
+    const t = String(s || '').toUpperCase();
+    let m = t.match(/(^|[^0-9])([0-9]{1,2})R([0-9])(?![0-9])/);
+    if (m) {
+      const v = parseFloat(m[2] + '.' + m[3]);
+      if (v >= 1 && v <= 100) return v;
+    }
+    m = t.match(/(^|[^0-9])([0-9]{1,3}(?:\.[0-9]+)?)V(?![A-Z0-9])/);
+    if (m) {
+      const v = parseFloat(m[2]);
+      if (v >= 1 && v <= 100) return v;
+    }
+    return null;
+  };
+  const devProps = (x) => {
+    const op = (x && x.otherProperty) || {};
+    const declared = parseVolt(op['Voltage Rating']);
+    return {
+      lcsc: x.supplierId || op['Supplier Part'] || null,
+      val: op['Value'] || null,
+      fp: op['Supplier Footprint'] || x.footprintName || '',
+      volt: declared !== null ? declared : voltFromName(x.name),
+      volt_declared: declared !== null,
+      cls: op['JLCPCB Part Class'] || null,
+    };
+  };
+  // THT / SMD / MODULE 是通用描述，不做封装过滤
+  const PKG_ALIAS = { 'CD54': ['5X5'], 'CD75': ['7X7'], 'CD43': ['4X4'] };
+  const expectPkg = (p) => {
+    const raw = String(p || '').toUpperCase();
+    if (['', 'THT', 'SMD', 'MODULE'].indexOf(raw) >= 0) return [];
+    // CD54 是功率电感的口头叫法，库里写作 "SMD,5x5mm"，归一到同一组可接受写法
+    return [normCode(raw)].concat(PKG_ALIAS[raw] || []).map(normCode);
+  };
+  const fpOk = (props, wants) => {
+    if (!wants || !wants.length) return true;
+    const fp = normCode(props.fp);
+    return wants.some((w) => w && fp.indexOf(w) >= 0);
+  };
+  // strict=true 时不允许"库里没写值"蒙混过关：值+封装检索阶段必须能读出 Value 才算数，
+  // 否则会抓到名字就叫 "0402" 的伪编号件（实测：C99 开头的社区编号封装写成 R0402）
+  const valOk = (props, want, strict) => {
+    if (!want) return true;
+    if (props.val === null || props.val === undefined) return !strict;
+    return normVal(props.val) === normVal(want);
+  };
+  // 耐压是硬约束：库里没标耐压时放行并如实记录，标了就必须够
+  const voltOk = (props, minV) => !minV || props.volt === null || props.volt + 0.001 >= Number(minV);
+
+  const searchRetry = async (kw, size, pages) => {
+    for (let k = 0; k < 20; k++) {
+      try {
+        const all = [];
+        for (let pg = 1; pg <= (pages || 1); pg++) {
+          const r = peelVal(await eda.lib_Device.search(kw, libUuid, undefined, undefined, size || 20, pg));
+          const arr = Array.isArray(r) ? r : (r && r.list) || [];
+          if (!arr.length) break;
+          all.push(...arr);
+        }
+        if (all.length) return all;
+      } catch (e) { out.lastSearchErr = String((e && e.message) || e).slice(0, 120); }
+      await sleep(600);
+    }
+    return [];
+  };
+
+  // 名称模糊时的候选优选（仅作最后兜底）
+  const pickBest = (arr, key, pkg) => {
     const k = String(key).toUpperCase();
-    for (const x of arr) { if (String(x.name || '').toUpperCase() === k) return x; }
-    for (const x of arr) { if (String(x.name || '').toUpperCase().indexOf(k) === 0) return x; }
-    return arr[0];
+    const want = expectPkg(pkg);
+    const nameOf = (x) => String(x.name || '').toUpperCase();
+    const fpHas = (x) => fpOk(devProps(x), want);
+    if (want) {
+      for (const x of arr) { if (nameOf(x) === k && fpHas(x)) return { dev: x, pkgOk: true }; }
+      for (const x of arr) { if (nameOf(x).indexOf(k) === 0 && fpHas(x)) return { dev: x, pkgOk: true }; }
+      for (const x of arr) { if (fpHas(x)) return { dev: x, pkgOk: true }; }
+    }
+    for (const x of arr) { if (nameOf(x) === k) return { dev: x, pkgOk: !want }; }
+    for (const x of arr) { if (nameOf(x).indexOf(k) === 0) return { dev: x, pkgOk: !want }; }
+    return { dev: arr[0], pkgOk: !want };
   };
 
   out.stage = 'placeComponents';
   let libUuid = null;
   try { libUuid = await eda.lib_LibrariesList.getSystemLibraryUuid(); }
   catch (e) { out.libErr = String((e && e.message) || e).slice(0, 150); }
+
+  const resolveDevice = async (d) => {
+    const wantPkg = expectPkg(d.pkg);
+    // 1) 立创编号
+    if (d.lcsc) {
+      try {
+        const r = peelVal(await eda.lib_Device.getByLcscIds([d.lcsc], libUuid, true));
+        const arr = Array.isArray(r) ? r : (r && (r.list || r.devices)) || [];
+        if (arr.length) {
+          const props = devProps(arr[0]);
+          if (props.lcsc && props.lcsc !== d.lcsc) {
+            out.lcscMismatch = (out.lcscMismatch || []).concat([d.ref + ':' + d.lcsc + '->' + props.lcsc]);
+          }
+          // 编号命中的器件仍要过一遍值/耐压校验，编号对但参数不合规要拦下来
+          if (valOk(props, d.value) && voltOk(props, d.minV)) {
+            return { dev: arr[0], route: 'lcsc', props };
+          }
+          out.lcscParamMiss = (out.lcscParamMiss || []).concat([
+            d.ref + ':' + d.lcsc + '(val=' + props.val + ',volt=' + props.volt + ')']);
+        }
+      } catch (e) {
+        out.lcscErr = (out.lcscErr || '') + d.lcsc + ':' + String((e && e.message) || e).slice(0, 80) + ' ';
+      }
+    }
+    // 2) JLC 料号（阻值 -> 料号 可确定性推导，覆盖任意动态阻值）
+    if (d.pin) {
+      const arr = await searchRetry(d.pin, 10, 1);
+      const hit = arr.find((x) => String(x.name || '').toUpperCase() === String(d.pin).toUpperCase());
+      if (hit) {
+        const props = devProps(hit);
+        if (fpOk(props, wantPkg) && valOk(props, d.value)) {
+          return { dev: hit, route: 'partNumber', props };
+        }
+      }
+    }
+    // 3) 值 + 封装 + 耐压 三重约束（电容没有规律料号，走这条）
+    if (d.value) {
+      const arr = await searchRetry(String(d.value) + (d.pkg ? ' ' + d.pkg : ''), 50, 2);
+      const good = arr.filter((x) => {
+        const p = devProps(x);
+        return fpOk(p, wantPkg) && valOk(p, d.value, true) && voltOk(p, d.minV);
+      });
+      if (good.length) {
+        // 结果排序必须可复现：基础库件优先（贴片免费、成本低），同档按编号升序定序。
+        // 否则同样的需求两次运行可能选到不同 C 编号，BOM 不可复现。
+        const lcscNum = (x) => {
+          const p = devProps(x);
+          const m = String(p.lcsc || '').match(/C(\d+)/);
+          return m ? parseInt(m[1], 10) : 1e15;
+        };
+        good.sort((a, b) => {
+          const ba = devProps(a).cls === 'Basic Part' ? 0 : 1;
+          const bb = devProps(b).cls === 'Basic Part' ? 0 : 1;
+          return ba !== bb ? ba - bb : lcscNum(a) - lcscNum(b);
+        });
+        return { dev: good[0], route: 'value+package', props: devProps(good[0]) };
+      }
+    }
+    // 4) 名称模糊兜底
+    for (const kw of [d.key, d.part].filter(Boolean)) {
+      const arr = await searchRetry(kw, 20, 3);
+      if (arr.length) {
+        const pk = pickBest(arr, kw, d.pkg);
+        if (pk.dev) return { dev: pk.dev, route: 'keyword', props: devProps(pk.dev), pkgOk: pk.pkgOk };
+      }
+    }
+    return { dev: null, route: null, props: null };
+  };
+
   const base = { projectId: out.projectUuid, schematicName: out.schematicName, pageName: out.pageName };
   const placed = [];
   for (const d of (CFG.devices || [])) {
     if (!out.docReady) { placed.push({ ref: d.ref, key: d.key, ok: false, err: '图页未就绪，跳过放置' }); continue; }
-    let dev = null;
-    // 库索引冷启动需数秒；getLibrariesReadyState() 返回 ready 早于索引可用，只能重试 search。
-    for (let k = 0; k < 20; k++) {
-      try {
-        const r = await eda.lib_Device.search(d.key, libUuid, undefined, undefined, 8, 1);
-        const arr = Array.isArray(r) ? r : (r && r.list) || [];
-        if (arr.length) { dev = pickBest(arr, d.key); out.lastSearchLoops = k + 1; break; }
-      } catch (e) { out.lastSearchErr = String((e && e.message) || e).slice(0, 120); }
-      await sleep(500);
+    const res = await resolveDevice(d);
+    if (!res.dev) {
+      placed.push({ ref: d.ref, key: d.key, ok: false,
+        err: '库里没有匹配器件（编号/料号/值+封装均未命中）' });
+      continue;
     }
-    if (!dev) { placed.push({ ref: d.ref, key: d.key, ok: false, err: '库中未找到该器件' }); continue; }
+    const p = res.props;
+    const pkgMatched = (res.pkgOk !== undefined) ? res.pkgOk : fpOk(p, expectPkg(d.pkg));
     try {
-      const res = await eda.sch_SourcePrimitiveComponent.add(Object.assign({}, base, {
-        libraryUuid: dev.libraryUuid || libUuid, name: dev.name, x: d.x, y: d.y,
+      const r = await eda.sch_SourcePrimitiveComponent.add(Object.assign({}, base, {
+        libraryUuid: res.dev.libraryUuid || libUuid, name: res.dev.name, x: d.x, y: d.y,
       }));
-      const v = (res && res.value) || {};
+      const v = (r && r.value) || {};
       placed.push({
-        ref: d.ref, key: d.key, device: dev.name || null, footprint: dev.footprintName || null,
+        ref: d.ref, key: d.key, route: res.route, device: res.dev.name || null,
+        lcsc: p.lcsc, value_expected: d.value || null, value_found: p.val,
+        footprint: p.fp || null, part_class: p.cls, voltage: p.volt,
+        // 库里没写耐压时 voltOk 会放行，但必须显式标注"耐压未核实"，不能当已校验
+        min_v: d.minV || null, volt_unverified: !!(d.minV && p.volt === null),
+        pkg_expected: d.pkg || null, pkg_matched: pkgMatched,
         primitiveId: v.primitiveId || null, designator: v.designator || null, ok: !!(v.primitiveId),
       });
     } catch (e) {
-      placed.push({ ref: d.ref, key: d.key, ok: false, err: String((e && e.message) || e).slice(0, 200) });
+      placed.push({ ref: d.ref, key: d.key, route: res.route, lcsc: p.lcsc,
+        ok: false, err: String((e && e.message) || e).slice(0, 200) });
     }
   }
   out.placed = placed;
   const okCount = placed.filter((p) => p.ok).length;
   out.placedCount = okCount;
+  // 定位路线统计，便于判断有多少是真靠编号拿到的
+  out.routeStats = {};
+  for (const p of placed) { if (p.ok && p.route) out.routeStats[p.route] = (out.routeStats[p.route] || 0) + 1; }
   if (okCount) out.steps.push('placeComponents');
 
-  out.stage = 'netlistWires';
+  // === 自动接线：注入网表 -> EDA 自动布线 ===
+  // 实测链路（v4.1.126）：save + waitForAllDocsConsistent 让网表重算，
+  // 再 setNetlist('JLCEDA', json, 'Wire') 写入引脚网络归属，
+  // 最后 sch_Document.autoRouting() 生成带避让折点的真实走线。
+  // 注意：枚举要传值（'Wire'）而非成员名（'WIRE'）；getNetlist 读的是缓存，刷新前不含新放置的元件。
+  out.stage = 'injectNetlist';
   const wires = [];
-  for (const w of (CFG.wires || [])) {
+  const refreshDocs = async () => {
+    try { await eda.sch_Document.save(); } catch (e) { out.saveErr = String((e && e.message) || e).slice(0, 120); }
+    try { await eda.sch_Document.waitForAllDocsConsistent(); } catch (e) { out.consistentErr = String((e && e.message) || e).slice(0, 120); }
+  };
+  // BOM 位号与 EDA 自动分配位号不一致（EDA 按器件类型重排），必须先建映射
+  const desigOf = {};
+  for (const p of placed) { if (p.ok && p.designator) desigOf[p.ref] = p.designator; }
+  out.designatorMap = desigOf;
+
+  const rules = CFG.netRules || [];
+  if (rules.length && okCount) {
+    await refreshDocs();
     try {
-      const res = await eda.sch_SourcePrimitiveWire.add(Object.assign({}, base, { line: w.line, net: w.net }));
-      const v = (res && res.value) || {};
-      wires.push({ net: w.net, primitiveId: v.primitiveId || null, ok: !!(v.primitiveId) });
+      const nlRaw = peelVal(await eda.sch_Netlist.getNetlist('JLCEDA'));
+      let nlObj = nlRaw;
+      if (typeof nlObj === 'string') nlObj = JSON.parse(nlObj);
+      if (!nlObj || !nlObj.components) throw new Error('网表结构异常');
+
+      let applied = 0;
+      const missed = [];
+      for (const r of rules) {
+        const target = desigOf[r.ref];
+        if (!target) { missed.push(r.ref + ':' + r.pinName + '（位号未映射）'); continue; }
+        let cid = null;
+        for (const k in nlObj.components) {
+          const c = nlObj.components[k] || {};
+          if (c.props && c.props.Designator === target) { cid = k; break; }
+        }
+        if (!cid) { missed.push(r.ref + '->' + target + '（网表中无此器件）'); continue; }
+        const pinMap = nlObj.components[cid].pinInfoMap || {};
+        let key = null;
+        const normPin = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        // "#2" 表示按引脚号定位：LED 这类符号的引脚名是 "+" / "-"，名字匹配会退化成空串
+        const want = String(r.pinName || '');
+        if (want.charAt(0) === '#') {
+          const num = want.slice(1);
+          if (pinMap[num] !== undefined) key = num;
+        } else {
+          const cands = want.split('|').map((s) => String(s).toUpperCase()).filter(Boolean);
+          // 先精确名
+          for (const c of cands) {
+            for (const pn in pinMap) { if (String((pinMap[pn] || {}).name || '').toUpperCase() === c) { key = pn; break; } }
+            if (key !== null) break;
+          }
+          // 再忽略符号（"~RESET" / 上划线写法）
+          if (key === null) {
+            for (const c of cands) {
+              const nc = normPin(c);
+              for (const pn in pinMap) { if (nc && normPin((pinMap[pn] || {}).name) === nc) { key = pn; break; } }
+              if (key !== null) break;
+            }
+          }
+          // 最后前缀包含
+          if (key === null) {
+            for (const c of cands) {
+              const nc = normPin(c);
+              for (const pn in pinMap) {
+                const nm = normPin((pinMap[pn] || {}).name);
+                if (nc && nm && (nm.indexOf(nc) === 0 || nc.indexOf(nm) === 0)) { key = pn; break; }
+              }
+              if (key !== null) break;
+            }
+          }
+        }
+        if (key === null) { missed.push(target + ':' + r.pinName + '（引脚名不存在）'); continue; }
+        pinMap[key].net = r.net;
+        applied++;
+      }
+      out.netRulesApplied = applied;
+      out.netRulesMissed = missed;
+
+      if (applied) {
+        const st = await eda.sch_Netlist.setNetlist('JLCEDA', JSON.stringify(nlObj), 'Wire');
+        out.setNetlistOk = (st === true) || (st && st.ok !== false);
+        if (out.setNetlistOk) out.steps.push('injectNetlist');
+        await refreshDocs();
+
+        try {
+          const ar = await eda.sch_Document.autoRouting();
+          out.autoRouted = (ar === undefined) || (ar === true) || (ar && ar.ok !== false);
+          if (out.autoRouted) out.steps.push('autoRouting');
+        } catch (e) { out.autoRouteErr = String((e && e.message) || e).slice(0, 200); }
+
+        await refreshDocs();
+        try {
+          const wl = peelVal(await eda.sch_PrimitiveWire.getAll());
+          const arr = Array.isArray(wl) ? wl : [];
+          for (const w of arr) {
+            wires.push({
+              net: w.net || null,
+              points: Array.isArray(w.line) ? w.line.length / 2 : 0,
+              primitiveId: w.primitiveId || null,
+              ok: true,
+            });
+          }
+        } catch (e) { out.wireReadErr = String((e && e.message) || e).slice(0, 200); }
+      }
     } catch (e) {
-      wires.push({ net: w.net, ok: false, err: String((e && e.message) || e).slice(0, 160) });
+      out.netlistErr = String((e && e.message) || e).slice(0, 300);
     }
   }
   out.wires = wires;
-  if (wires.some((w) => w.ok)) out.steps.push('netlistWires');
+  out.wireCount = wires.length;
+  // 导线数量不等于连通性：按网络名去重，才能对上"该连的网络是否都连上了"
+  out.wireNets = Array.from(new Set(wires.map((w) => w.net).filter(Boolean)));
+  out.ruleNets = Array.from(new Set((CFG.netRules || []).map((r) => r.net)));
 
   out.stage = 'schDrc';
+  // strict=true 的布尔门禁把 warning 也算不通过，单看 true/false 没法判断"有没有真错误"。
+  // 改取详细条目（includeVerboseError=true），按 type 自行归类：fatalError/error 才是硬伤。
   try {
-    out.drc = await eda.sch_Drc.check(true, false, false);
+    const dr = peelVal(await eda.sch_Drc.check(true, false, true));
+    const list = Array.isArray(dr) ? dr : (dr && dr.errors) || [];
+    if (Array.isArray(dr) || (dr && dr.errors)) {
+      const tally = { fatalError: 0, error: 0, warn: 0, other: 0 };
+      const samples = [];
+      for (const e of list) {
+        const t = (e && e.type) || 'other';
+        if (tally[t] === undefined) tally.other++; else tally[t]++;
+        if (samples.length < 12) {
+          samples.push({ type: t, rule: (e && (e.rule || e.code)) || null,
+            desc: String((e && (e.description || e.message || e.msg)) || '').slice(0, 160) });
+        }
+      }
+      out.drc = { passed: tally.fatalError === 0 && tally.error === 0, total: list.length, tally, samples };
+    } else {
+      out.drc = { passed: dr === true, total: null, note: '接口只回了布尔门禁值' };
+    }
     out.steps.push('schDrc');
   } catch (e) { out.drcErr = String((e && e.message) || e).slice(0, 220); }
 
@@ -434,6 +717,71 @@ class LcedaBackend:
             return "LED"
         return head or value
 
+    @staticmethod
+    def _net_rules(bom: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """生成「位号 + 引脚名 -> 网络名」规则，供 EDA 侧注入网表。
+
+        引脚名取自元件库真实数据（本机实测采集）：
+        - NE555 / TP4056 等 IC 用电气名（VCC / GND / OUT / THRES …）
+        - 电阻电容等无源件引脚名就是 "1" / "2"，没有电气语义，故按位号角色分配
+        位号（ref）用的是 BOM 里的设计位号；EDA 会自动重排位号（实测电阻会被编成 U3），
+        因此注入前必须用放置返回的 designator 做映射，不能直接按 ref 匹配。
+
+        当前规则集对应「555 呼吸灯」模板；扩展板型时按同样的表追加分支。
+        """
+        VBAT, GND, VBUS = "VBAT", "GND", "VBUS"
+        TIMING, DISCH, OUT_A, LED_A, PROG = "TIMING", "DISCH", "OUT_A", "LED_A", "PROG"
+        CC1, CC2 = "CC_1", "CC_2"
+        rules: list[tuple[str, str, str]] = []
+
+        for b in bom:
+            ref = str(b.get("ref") or "")
+            part = str(b.get("part") or "").upper()
+
+            if "555" in part:
+                # 实测：不同 555 符号的复位脚名不一致（C504549 写 RESET，C7593 写 RST），
+                # 所以按别名逐个试，别把名字写死
+                rules += [
+                    (ref, "VCC", VBAT), (ref, "GND", GND),
+                    (ref, "RST|RESET", VBAT),
+                    (ref, "CONT", GND), (ref, "OUT", OUT_A),
+                    (ref, "TRIG", TIMING), (ref, "THRES", TIMING), (ref, "DISCH", DISCH),
+                ]
+            elif "TP4056" in part:
+                rules += [
+                    (ref, "VCC", VBUS), (ref, "BAT", VBAT), (ref, "GND", GND),
+                    (ref, "PROG", PROG), (ref, "CE", VBUS), (ref, "TEMP", GND),
+                ]
+            elif ref == "BT1":
+                rules += [(ref, "1", VBAT), (ref, "2", GND)]
+            elif ref == "J1":
+                rules += [(ref, "VBUS", VBUS), (ref, "GND", GND),
+                          (ref, "CC1", CC1), (ref, "CC2", CC2)]
+            elif ref == "R_CC1":
+                rules += [(ref, "1", CC1), (ref, "2", GND)]
+            elif ref == "R_CC2":
+                rules += [(ref, "1", CC2), (ref, "2", GND)]
+            elif ref == "R1":
+                rules += [(ref, "1", VBAT), (ref, "2", DISCH)]
+            elif ref == "R2":
+                rules += [(ref, "1", DISCH), (ref, "2", TIMING)]
+            elif ref == "R3":
+                rules += [(ref, "1", OUT_A), (ref, "2", LED_A)]
+            elif ref == "R_PROG":
+                rules += [(ref, "1", PROG), (ref, "2", GND)]
+            elif ref == "C1":
+                rules += [(ref, "1", TIMING), (ref, "2", GND)]
+            elif ref.startswith("C"):
+                # 其余电容均为电源去耦：一端所在轨、一端地
+                rail = VBUS if ref == "C4" else VBAT
+                rules += [(ref, "1", rail), (ref, "2", GND)]
+            elif ref == "D1":
+                # 实测（NCD0805R1 / C84256）：引脚名是符号 "+" / "-"，不是字母，
+                # 名字匹配会退化，只能按引脚号定位：1=k 极、2=a 极
+                rules += [(ref, "#2", LED_A), (ref, "#1", GND)]
+
+        return [{"ref": r, "pinName": p, "net": n} for (r, p, n) in rules]
+
     def generate(self, spec: DesignSpec, bom: list[dict[str, Any]], out_dir: Path) -> dict[str, Any]:
         ok, msg = self.available()
         if not ok:
@@ -447,14 +795,24 @@ class LcedaBackend:
         # 工程名仅允许 a-zA-Z0-9-，友好名可含中文
         proj_name = f"wish2hw-{stamp}".replace("_", "-")
 
-        # 元件布局：5 列网格，间距留足，避免图元重叠（重叠会让 DRC 报错）
-        per_row = 5
+        # 元件布局：4 列网格。两个实测约束：
+        # 1) 间距必须留足——5×3 / 220×160 时 Type-C 16P、TO-220 这类宽体器件会互相重叠，
+        #    自动布线直接放弃（生成 0 条导线）。
+        # 2) 必须落在图纸内——A4 横向约 1169×826 单位，超出会被 DRC 判 OBJECTOUTSIDESHEET。
+        per_row = 4
         devices = [
             {
                 "ref": b["ref"],
                 "key": self._search_key(b),
-                "x": 150 + (i % per_row) * 220,
-                "y": 150 + (i // per_row) * 160,
+                # 封装必须一起传：只按名字搜会把电位器当电阻、把直插灯珠当 0805
+                "pkg": b.get("package"),
+                # 立创定位三件套：编号优先，料号次之，值和耐压用于落地前自校验
+                "lcsc": b.get("lcsc"),
+                "pin": b.get("lcsc_pn"),
+                "value": b.get("value"),
+                "minV": b.get("min_v"),
+                "x": 110 + (i % per_row) * 270,
+                "y": 110 + (i // per_row) * 165,
             }
             for i, b in enumerate(bom)
         ]
@@ -465,9 +823,9 @@ class LcedaBackend:
             # 用正斜杠：实测 EDA 侧对反斜杠拼接的目录串返回 false，正斜杠稳定可写
             "outDir": out_dir.as_posix(),
             "devices": devices,
-            # 连线的锚点需要元件引脚坐标，当前 API 未能在 headless 下返回引脚信息，
-            # 因此这里留空并如实标注，不用猜测的坐标硬连（会短接错误网络）。
-            "wires": [],
+            # 自动接线走「网表注入 + EDA 自动布线」：给出 位号+引脚名 -> 网络名 的规则，
+            # EDA 侧改 pinInfoMap.net 后调 autoRouting，由 EDA 自己算带避让的走线。
+            "netRules": self._net_rules(bom),
             "files": [
                 {"name": "bom.csv", "text": self._bom_csv(bom)},
                 {"name": "eda_project.json", "text": json.dumps({
@@ -518,17 +876,52 @@ class LcedaBackend:
             "placed_count": len(placed_ok),
             "planned_count": len(devices),
             "placed": placed,
+            "lcsc_resolved": [
+                {"ref": p.get("ref"), "lcsc": p.get("lcsc"), "route": p.get("route"),
+                 "device": p.get("device"), "value_found": p.get("value_found"),
+                 "footprint": p.get("footprint"), "part_class": p.get("part_class"),
+                 "voltage": p.get("voltage"), "pkg_matched": p.get("pkg_matched")}
+                for p in placed_ok
+            ],
+            "route_stats": result.get("routeStats") or {},
+            "lcsc_mismatch": result.get("lcscMismatch") or [],
+            "lcsc_param_miss": result.get("lcscParamMiss") or [],
+            "lcsc_error": result.get("lcscErr"),
+            "voltage_unverified": [
+                {"ref": p.get("ref"), "lcsc": p.get("lcsc"), "device": p.get("device"),
+                 "need_v": p.get("min_v")}
+                for p in placed_ok if p.get("volt_unverified")
+            ],
             "placed_failed": [
                 {"ref": p.get("ref"), "key": p.get("key"), "err": p.get("err")}
                 for p in placed_fail
             ],
             "wires": result.get("wires") or [],
-            "drc": result.get("drc"),
+            "wire_count": result.get("wireCount"),
+            "wire_nets": result.get("wireNets") or [],
+            "rule_nets": result.get("ruleNets") or [],
+            "net_rules_applied": result.get("netRulesApplied"),
+            "net_rules_missed": result.get("netRulesMissed") or [],
+            "auto_routed": result.get("autoRouted"),
+            "auto_route_error": result.get("autoRouteErr"),
+            "netlist_error": result.get("netlistErr"),
+            "designator_map": result.get("designatorMap") or {},
+            "pkg_mismatch": [
+                {"ref": p.get("ref"), "key": p.get("key"),
+                 "device": p.get("device"), "footprint": p.get("footprint"),
+                 "expected": p.get("pkg_expected")}
+                for p in placed_ok if p.get("pkg_matched") is False
+            ],            "drc": result.get("drc"),
             "drc_error": result.get("drcErr"),
             "eda_bom": result.get("edaBom"),
             "eda_bom_note": None if result.get("edaBom") else
                             "EDA 侧未导出 BOM（通常因原理图内没有元件）",
-            "wiring_note": "元件已放置；连线锚点需要引脚坐标，当前 headless 下未取得，故未自动连线",
+            "wiring_note": (
+                f"按网表规则注入 {result.get('netRulesApplied') or 0} 个引脚网络，"
+                f"EDA 自动布线生成 {result.get('wireCount') or 0} 条导线"
+                if result.get("autoRouted") else
+                "网表注入或自动布线未生效，详见 netlist_error / auto_route_error"
+            ),
             "note": "工程、原理图、元件均为 EDA 真实对象；bom.csv 由本工具选型结果生成。",
         }
 
@@ -536,10 +929,12 @@ class LcedaBackend:
     def _bom_csv(bom: list[dict[str, Any]]) -> str:
         buf = io.StringIO()
         w = csv.writer(buf)
-        w.writerow(["序号", "位号", "型号/值", "器件", "封装", "数量", "单价(元)", "选型理由"])
+        w.writerow(["序号", "位号", "型号/值", "器件", "封装", "立创编号",
+                    "数量", "单价(元)", "选型理由"])
         for b in bom:
             w.writerow([b["idx"], b["ref"], b["value"], b["part"], b["package"],
-                        b["qty"], f"{b['unit_price']:.2f}", b.get("reason", "")])
+                        b.get("lcsc") or "", b["qty"], f"{b['unit_price']:.2f}",
+                        b.get("reason", "")])
         return buf.getvalue()
 
 

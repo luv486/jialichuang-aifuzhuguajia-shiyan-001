@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from . import lcsc
 from .spec import DesignSpec
 
 # 常用件价格（人民币，参考嘉立创商城小批量单价，用于成本估算）
@@ -116,7 +117,8 @@ def build_bom(spec: DesignSpec) -> list[dict[str, Any]]:
                     "kind": "led", "reason": "呼吸指示"})
         bom += [_res(f"{r_led:g}", "R3", f"LED 限流，目标 {i_led*1000:.0f}mA")]
         bom.append(_cap("100nF", 16.0, "C2", 5.0))
-        bom.append(_cap("10uF", 16.0, "C3", 5.0))
+        # 10uF 在 0402 里耐压普遍只有 6.3~10V，5V 轨要 16V 降额就得升到 0805（基础库有 25V）
+        bom.append(_cap("10uF", 16.0, "C3", 5.0, package="0805"))
         bom[-1]["reason"] = "电源去耦"
 
     # ---- 锂电池充电 ----
@@ -124,7 +126,8 @@ def build_bom(spec: DesignSpec) -> list[dict[str, Any]]:
         bom.append({"ref": "U2", "value": "TP4056", "part": "TP4056 线性锂电充电管理",
                     "package": "SOP-8", "qty": 1, "unit_price": PRICE["TP4056"],
                     "kind": "ic", "reason": "单节锂电恒流恒压充电，带 C/10 截止"})
-        bom += [_res("1.2k", "R_PROG", "充电电流设定（约 1A）"), _cap("10uF", 16.0, "C4", 5.0)]
+        bom += [_res("1.2k", "R_PROG", "充电电流设定（约 1A）"),
+                _cap("10uF", 16.0, "C4", 5.0, package="0805")]
         bom.append({"ref": "BT1", "value": "JST-2P", "part": "JST 2Pin 电池座",
                     "package": "THT", "qty": 1, "unit_price": PRICE["JST-2P"],
                     "kind": "connector", "reason": "单节锂电池接入"})
@@ -143,8 +146,8 @@ def build_bom(spec: DesignSpec) -> list[dict[str, Any]]:
         r1 = 100_000.0
         r2 = e24_nearest(r1 / ((vout or 12.0) / 0.6 - 1))
         bom += [_res("100k", "R_FB1", "反馈上分压"), _res(f"{r2/1000:g}k", "R_FB2", "反馈下分压（按 Vout 反算）")]
-        bom.append(_cap("100uF", 16.0, "C_IN", rail_in))
-        bom.append(_cap("100uF", 25.0, "C_OUT", rail_out))
+        bom.append(_cap("100uF", 16.0, "C_IN", rail_in, package="1206"))
+        bom.append(_cap("100uF", 25.0, "C_OUT", rail_out, package="1206"))
         bom[-1]["reason"] = "输出滤波，耐压按 2 倍降额"
 
     # ---- 降压 ----
@@ -157,8 +160,8 @@ def build_bom(spec: DesignSpec) -> list[dict[str, Any]]:
                         "package": "SOT-223", "qty": 1, "unit_price": PRICE["AMS1117-3.3"],
                         "kind": "ic",
                         "reason": f"压差仅 {need_drop:.1f}V，LDO 足够且更便宜"})
-            bom.append(_cap("10uF", 16.0, "C_IN", rail_in))
-            bom.append(_cap("22uF", 10.0, "C_OUT", rail_out))
+            bom.append(_cap("10uF", 16.0, "C_IN", rail_in, package="0805"))
+            bom.append(_cap("22uF", 10.0, "C_OUT", rail_out, package="0805"))
             bom[-1]["value"] = "22uF"
             bom[-1]["part"] = "CAP 22uF/10V"
         else:
@@ -177,9 +180,9 @@ def build_bom(spec: DesignSpec) -> list[dict[str, Any]]:
             r2 = e24_nearest(r1 / ((vout or 3.3) / 0.8 - 1))
             bom += [_res("100k", "R_FB1", "反馈上分压"),
                     _res(f"{r2/1000:g}k", "R_FB2", "反馈下分压（按 Vout 反算）")]
-            bom.append(_cap("100uF", 25.0, "C_IN", rail_in))
+            bom.append(_cap("100uF", 25.0, "C_IN", rail_in, package="1206"))
             bom[-1]["reason"] = "输入滤波，12V 输入按 25V 耐压降额"
-            bom.append(_cap("22uF", 10.0, "C_OUT", rail_out))
+            bom.append(_cap("22uF", 10.0, "C_OUT", rail_out, package="0805"))
 
     # ---- 主控 / 显示 / 传感器 ----
     if "mcu" in fns:
@@ -207,6 +210,9 @@ def build_bom(spec: DesignSpec) -> list[dict[str, Any]]:
     for i, item in enumerate(bom, start=1):
         item.setdefault("idx", i)
         item.setdefault("reason", "")
+
+    # 立创编号定位：选型定完再统一解析，保证每行都带可精确取件的信息
+    lcsc.annotate(bom)
     return bom
 
 
