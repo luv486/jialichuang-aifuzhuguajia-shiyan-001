@@ -74,6 +74,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="关闭自愈：引脚复核发现错接时不再自动删除重画（默认开启）")
     ap.add_argument("--fault", metavar="REF.PIN=NET",
                     help="自测用：在某引脚上注入一个别的网络的符号，制造错接，用来自证自愈有效")
+    ap.add_argument("--project", metavar="UUID",
+                    help="修一个已存在的 EDA 工程（配 --repair-only）：按同一套规则复核引脚网络，错接就删了重画")
+    ap.add_argument("--repair-only", action="store_true",
+                    help="只做复核与自愈，不新建工程、不动元件（需要 --project 与需求文本）")
     args = ap.parse_args(argv)
 
     if args.probe:
@@ -116,6 +120,13 @@ def main(argv: list[str] | None = None) -> int:
         ok, msg = backend.available()
         if not ok:
             backend_note = msg
+        elif args.repair_only or args.project:
+            if not args.project:
+                raise BackendError("--repair-only 需要同时给出 --project <工程 UUID>")
+            if args.backend != "lceda":
+                raise BackendError("--repair-only 只对 --backend lceda 有效")
+            artifacts = backend.repair_existing(args.project, bom, out,
+                                                repair=not args.no_repair)
         else:
             artifacts = backend.generate(spec, bom, out,
                                          route_mode=args.route_mode, stub=args.stub,
@@ -170,7 +181,30 @@ def main(argv: list[str] | None = None) -> int:
             if not c["passed"]:
                 print(f"  - [{c['level']}] {c['rule']}: {c['detail']}")
         print(f"产物：{out.resolve()}（spec.json / bom.csv / checks.json / plan.md）")
-        if artifacts:
+        if artifacts and args.repair_only:
+            # 修已有工程的报告：只有复核与自愈，没有放置/布线那些步骤
+            pc = artifacts.get("pin_check") or {}
+            if artifacts.get("net_rules_applied") is not None:
+                print(f"规则映射：{artifacts.get('net_rules_applied') or 0} 个引脚（"
+                      f"读回 {artifacts.get('pin_count') or 0} 个引脚坐标）")
+            for m in (artifacts.get("net_rules_missed") or [])[:6]:
+                print(f"  - 规则对不上 {m}")
+            for m in (artifacts.get("comps_missing") or [])[:6]:
+                print(f"  - 读不到几何 {m}")
+            if pc.get("total"):
+                print(f"引脚复核：{pc.get('matched')}/{pc['total']} 个引脚网络与设计一致"
+                      + ("" if not pc.get("mismatched") else f"，{len(pc['mismatched'])} 处不符"))
+                for m in (pc.get("mismatched") or [])[:8]:
+                    print(f"  ! {m}")
+            rp3 = artifacts.get("repair") or {}
+            if rp3.get("deleted") or rp3.get("drawn"):
+                print(f"自愈：{rp3.get('before')} → {rp3.get('after')} 个引脚对上"
+                      f"（{rp3.get('rounds')} 轮；删 {len(rp3.get('deleted') or [])} 处、"
+                      f"重画 {len(rp3.get('drawn') or [])} 处）")
+                for n in (rp3.get("notes") or [])[:5]:
+                    print(f"  - {n}")
+            print(f"报告：{(out / 'repair_report.json')}")
+        if artifacts and not args.repair_only:
             if artifacts.get("gerber_dir"):
                 print(f"制造文件：{artifacts['gerber_dir']}（mock 模拟，不可投产）")
             if artifacts.get("backend") == "lceda":
