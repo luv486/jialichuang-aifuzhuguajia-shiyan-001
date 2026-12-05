@@ -681,7 +681,7 @@ try {
           const addErr = [];
           const labelOnly = [];
           for (const rt of plan.routes) {
-            // 周边一点空位都没有的引脚：不画线，标签直接贴在引脚上（照样能命名）
+            // 兜底：规划器若判定"连一格短线都画不出"，只挂标签、不落线（当前版本已不会产生）
             if (rt.noWire) { labelOnly.push(rt.net + ':' + (rt.label || []).join(',')); continue; }
             try {
               let wid = null;
