@@ -308,7 +308,7 @@ python -m wish2hw --verify-lcsc
 - **改图：不是不能改，是只能"删了重画"**。实测（`tmp/probe_live.js`，v4.1.126）：业务层 `sch_PrimitiveWire.modify(id,{line})` 返回新几何但读回仍是原坐标（空转）；而业务层 `sch_PrimitiveWire.delete([id])` 返回 `true`、`getAll` 归零、`save()` 后重开仍为 0——**真的会删**。早前"改不了图"的结论测的是源数据层 `remove`（静默失败），结论已修正。
 - **自愈按网络重建，不按单脚修**：在 `U1.1`（SW）上放一个 VOUT 符号，四个 SW 脚会**全部**变成 VOUT——因为信号线是「空名导线 + 同名标签」，同名标签把几条线绑成同一个网络，符号落上去整条网络被改名。所以修复流程是：定位 → 删掉该网络的一切（符号、以它引脚为端点的线、锚在这些点的标签）→ 按规则把该网络每个脚重新铺一遍 → 重新复核，最多 2 轮、没改善就停。`--fault U1.1=VOUT` 可复现：复核 22/26 → 自愈删 18 处、重画 7 处 → **26/26**，重开工程 4 个 SW 脚全对。
 - **网格是 5 单位（0.05in），不是 10**。`autoRouting` 没有网格参数（`ISCH_DocumentAutoRoutingOptions` 只有 `uuids/netlist/designatorDeviceTypeMap`），无法从源头要求它对齐网格——这也是自研布线器存在的直接原因。
-- **换器件不再静默失败（规则推断层）**：`_net_rules` 是「型号字符串匹配模板」，换一颗同类 DC-DC（TPS5430 / MP2315 / SY8205 / LM317）就返回 0 条规则——元件照放、线一条不画，看到的是"放置 10/10 成功"却没接线的板。现在模板为空时改走 `wish2hw/rules_infer.js`：用**引脚功能别名**（`IN|VIN|VI`、`SW|LX|PH`、`FB|VFB|ADJ`、`BST|BOOT`、`GND|VSS|EP`）+ **引脚结构签名**（有自举脚 ⇒ 高边驱动 ⇒ 降压类）+ **立创库拓扑字段**（`Function=降压型` / `Topology=升压式` / `Description`）推断接线。实测换 TPS54302 → 20 条规则、20/20 引脚全对；换 MP2315（库无描述，且有 `VCC`／`AAM` 脚）→ 20/20，两个脚如实留空并说明原因。
+- **换器件不再静默失败（规则推断层）**：`_net_rules` 是「型号字符串匹配模板」，换一颗同类 DC-DC（TPS5430 / MP2315 / SY8205 / LM317）就返回 0 条规则——元件照放、线一条不画，看到的是"放置 10/10 成功"却没接线的板。现在模板为空时改走 `wish2hw/rules_infer.js`：用**引脚功能别名**（`IN|VIN|VI`、`SW|LX|PH`、`FB|VFB|ADJ`、`BST|BOOT`、`GND|VSS|EP`）+ **引脚结构签名**（有自举脚 ⇒ 高边驱动 ⇒ 降压类）+ **立创库拓扑字段**（`Function=降压型` / `Topology=升压式` / `Description`）推断接线。实测换 TPS54302 → 20 条规则、20/20 引脚全对；换 MP2315（库无描述，且有 `VCC`／`AAM` 脚）→ 20/20，两个脚如实留空并说明原因。2026-12-06 又补测三颗全新芯片：TPS563201（自举脚 `VBST`）、MP2307 / SY8205（自举脚 `BS`、散热焊盘 `EXP`）——它们曾因别名表缺项导致「流程报成功但自举电容没接」的静默错误；现在别名表覆盖 `VBST|BS|EXP|FEEDBACK|ONOFF`，真机换 TPS563201 生成 20 条规则、20/20 引脚全对，回读确认 `VBST→BST`、`C_BST→BST/SW`。非标准命名（如 XL1509 的 `OUTPUT` 开关脚）仍明确拒绝，不猜。
   - 证据不足时**不猜**：分不清升压降压就要求 `--topology buck|boost|linear`；"线性稳压"与 BOM 里的电感矛盾时直接拒绝（LM2596 的开关脚就叫 `OUTPUT`，按名字会被误判成 LDO）。拒绝发生在**放置元件之前**，不留半成品工程。
   - 别名表刻意不含 `VCC/VDD`：MP2315 的 7 脚叫 `VCC`，是内部 LDO 输出，按 VIN 处理会短到输入轨上。
   - 换芯片后留下的孤儿件（如没有补偿脚时的 `R_COMP/C_COMP`）逐条报出，而不是留给 DRC 去报"悬空"。
@@ -329,7 +329,8 @@ wish2hw/          # 主包：parser/spec/design/lcsc/bomfile/revise/router.js/ru
   bomfile.py      # 外部 BOM 覆盖：按位号换料（patch）/ 整份替换（replace），编号锁定
   revise.py       # 增量改版：需求差分 + 锁定约束 + 非公共网络子图闭包
 tests/cases/      # 3 个案例定义（JSON，run_cases.py 只扫这里）
-tests/bom_tps54302.json      # 换料示例（不放在 cases/，避免被案例扫描误读）
+tests/bom_tps54302.json      # 换料示例（TPS54302，不放在 cases/，避免被案例扫描误读）
+tests/bom_tps563201.json     # 换料示例（TPS563201，自举脚名 VBST 的全新器件）
 tests/run_cases.py
 tests/test_bomfile.py        # 外部 BOM 单测（python，不启动 EDA）
 tests/test_revise.py         # 增量改版单测（python，不启动 EDA）

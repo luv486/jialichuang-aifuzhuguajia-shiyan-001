@@ -202,5 +202,73 @@ function netOf(rules, ref, pin) {
   check(bare.gaps.some((g) => /C_BST/.test(g)), '无 C_BST 时应报自举电容缺失');
 }
 
+/* ---- 7. 换料实测：三颗模板外新芯片的真实引脚（2026-12-06 库采集）----
+   这些引脚名曾漏出「自举脚悬空、C_BST 白放」的静默错误：
+   流程报 17 条规则、ok=true，但板子的高边驱动根本不工作。 */
+{
+  const peri = () => [
+    { ref: 'C_IN', pins: pins([[1, '1'], [2, '2']]) },
+    { ref: 'C_OUT', pins: pins([[1, '1'], [2, '2']]) },
+    { ref: 'L1', pins: pins([[1, '1'], [2, '2']]) },
+    { ref: 'D1', pins: pins([[1, '1'], [2, '2']]) },
+    { ref: 'C_BST', pins: pins([[1, '1'], [2, '2']]) },
+    { ref: 'R_FB1', pins: pins([[1, '1'], [2, '2']]) },
+    { ref: 'R_FB2', pins: pins([[1, '1'], [2, '2']]) },
+  ];
+  // TPS563201DDCR / C116592：自举脚叫 VBST（不是 BST/BOOT）
+  const tps = INF.infer([
+    { ref: 'U1', part: 'TPS563201DDCR', desc: '功能类型:降压型;', function: '降压型', topology: '降压式',
+      pins: pins([[1, 'GND'], [2, 'SW'], [3, 'VIN'], [4, 'VFB'], [5, 'EN'], [6, 'VBST']]) },
+    ...peri(),
+  ], {});
+  console.log(`TPS563201: role=${tps.decisions[0].role} 规则 ${tps.rules.length} 条 | ${tps.decisions[0].evidence}`);
+  check(tps.decisions[0].role === 'buck', 'TPS563201 应由 SW+VBST 判为降压');
+  check(netOf(tps.rules, 'U1', 6) === 'BST', 'TPS563201.VBST(#6) 必须接 BST 网络');
+  check(netOf(tps.rules, 'C_BST', 1) === 'BST' && netOf(tps.rules, 'C_BST', 2) === 'SW',
+        'TPS563201 的 C_BST 必须接 BST↔SW');
+  check(!tps.gaps.some((g) => /VBST/.test(g)), 'VBST 不应再报未接线');
+  check(!tps.orphans.some((o) => o.ref === 'C_BST'), 'C_BST 不应是孤儿件');
+  check(netOf(tps.rules, 'U1', 4) === 'FB', 'VFB 应接 FB');
+
+  // MP2307DN-LF-Z / C18921：自举脚 BS、散热焊盘 EXP
+  const mp = INF.infer([
+    { ref: 'U1', part: 'MP2307DN-LF-Z', desc: '功能类型:降压型;', function: '降压型', topology: '降压式',
+      pins: pins([[1, 'BS'], [2, 'IN'], [3, 'SW'], [4, 'GND'], [5, 'FB'],
+                  [6, 'COMP'], [7, 'EN'], [8, 'SS'], [9, 'EXP']]) },
+    ...peri(),
+    { ref: 'R_COMP', pins: pins([[1, '1'], [2, '2']]) },
+    { ref: 'C_COMP', pins: pins([[1, '1'], [2, '2']]) },
+  ], {});
+  console.log(`MP2307: role=${mp.decisions[0].role} 规则 ${mp.rules.length} 条 | ${mp.decisions[0].evidence}`);
+  check(netOf(mp.rules, 'U1', 1) === 'BST', 'MP2307.BS(#1) 必须接 BST');
+  check(netOf(mp.rules, 'U1', 9) === 'GND', 'MP2307.EXP(#9) 散热焊盘必须接地');
+  check(netOf(mp.rules, 'U1', 6) === 'COMP', 'COMP 应接 COMP 网络');
+  check(!mp.gaps.some((g) => /BS\)/.test(g)), 'BS 不应再报未接线');
+
+  // SY8205FCC / C111875：LX + BS，双 VIN，内部 LDO VCC 不接
+  const sy = INF.infer([
+    { ref: 'U1', part: 'SY8205FCC', desc: '功能类型:降压型;', function: '降压型', topology: '降压式',
+      pins: pins([[1, 'BS'], [2, 'LX'], [3, 'EN'], [4, 'SS'], [5, 'FB'],
+                  [6, 'VCC'], [7, 'VIN'], [8, 'VIN'], [9, 'GND']]) },
+    ...peri(),
+  ], {});
+  console.log(`SY8205: role=${sy.decisions[0].role} 规则 ${sy.rules.length} 条 | ${sy.decisions[0].evidence}`);
+  check(netOf(sy.rules, 'U1', 1) === 'BST', 'SY8205.BS(#1) 必须接 BST');
+  check(netOf(sy.rules, 'U1', 7) === 'VIN' && netOf(sy.rules, 'U1', 8) === 'VIN', '双 VIN 脚都要接');
+  check(netOf(sy.rules, 'U1', 6) === null, 'SY8205.VCC 是内部 LDO，不得接 VIN');
+
+  // XL1509-ADJ：老器件命名非标准，必须拒绝而不是静默出板
+  const xl = INF.infer([
+    { ref: 'U1', part: 'XL1509-ADJ-EV', desc: '功能类型:降压型;', function: '降压型', topology: '',
+      pins: pins([[1, 'VIN'], [2, 'OUTPUT'], [3, 'FEEDBACK'], [4, 'ON/OFF'],
+                  [5, 'GND'], [6, 'GND'], [7, 'GND'], [8, 'GND']]) },
+    ...peri(),
+  ], {});
+  console.log(`XL1509-ADJ: ok=${xl.ok} needsTopology=${xl.needsTopology}`);
+  check(!xl.ok && xl.needsTopology, '开关脚叫 OUTPUT 的非标准器件必须拒绝，不能猜');
+  check(INF.hit('FEEDBACK', 'FB') && INF.hit('ON/OFF', 'EN') && INF.hit('EXP', 'GND'),
+        'FEEDBACK/ONOFF/EXP 别名应被识别');
+}
+
 console.log(`\n通过 ${pass}，失败 ${fail}`);
 if (fail) process.exit(1);

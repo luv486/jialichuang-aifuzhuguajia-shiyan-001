@@ -1,0 +1,12 @@
+{
+  "mode": "patch",
+  "note": "降压主芯片 MP1584EN → TPS563201DDCR（SOT-23-THIN-6 / C116592），外围件不动；自举脚名为 VBST",
+  "overrides": {
+    "U1": {
+      "value": "TPS563201DDCR",
+      "part": "TPS563201DDCR 同步降压",
+      "package": "SOT-23-THIN-6",
+      "lcsc": "C116592"
+    }
+  }
+}

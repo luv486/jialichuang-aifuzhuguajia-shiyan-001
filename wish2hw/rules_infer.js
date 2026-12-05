@@ -27,11 +27,16 @@ var WISH2HW_INFER = (function () {
      按 VIN 处理会直接把内部稳压管短到输入轨上（实测符号引脚名确认存在）。*/
   var ALIAS = {
     VIN:  ['VIN', 'VI', 'IN', 'PVIN', 'AVIN', 'DCIN', 'VINP'],
-    GND:  ['GND', 'VSS', 'EP', 'PAD', 'EPAD', 'GNDPAD', 'PGND', 'AGND', 'SGND'],
+    // EXP 是 SOIC-8-EP 的散热焊盘（MP2307/SY8205 实测），必须落地，不能当"未接线"
+    GND:  ['GND', 'VSS', 'EP', 'EXP', 'PAD', 'EPAD', 'GNDPAD', 'PGND', 'AGND', 'SGND'],
     SW:   ['SW', 'LX', 'PH', 'PHASE', 'SWITCH', 'SWO'],
-    FB:   ['FB', 'VFB', 'ADJ', 'VSENSE', 'SENSE', 'TRIM', 'VOS'],
-    EN:   ['EN', 'ENABLE', 'SHDN', 'RUN', 'UVLO', 'CE'],
-    BST:  ['BST', 'BOOT', 'CB', 'BOOTSTRAP'],
+    // FEEDBACK 是 XL1509 等老器件的完整写法；'FB' 前缀匹配认不出它
+    FB:   ['FB', 'VFB', 'ADJ', 'VSENSE', 'SENSE', 'TRIM', 'VOS', 'FEEDBACK'],
+    // ON/OFF 归一化后是 ONOFF（XL1509 实测）
+    EN:   ['EN', 'ENABLE', 'SHDN', 'RUN', 'UVLO', 'CE', 'ONOFF'],
+    // VBST(TPS563201) / BS(MP2307,SY8205) 是自举脚的常见别名。
+    // 漏掉它们会让"自举电容没接"被当成"未接线"如实标注——板子能通过引脚复核却无法工作。
+    BST:  ['BST', 'VBST', 'BS', 'BOOT', 'CB', 'BOOTSTRAP'],
     COMP: ['COMP', 'ITH', 'VC'],
     VOUT: ['VOUT', 'VO', 'OUT', 'VOUTP']
   };
