@@ -117,25 +117,27 @@ DesignSpec           统一的中间表示（板型/功能/接口/电源/约束�
 # 探测客户端、版本与 CLI 就绪状态
 python -m wish2hw --probe
 
-# 真实驱动 EDA：建工程 → 建原理图 → 工件落盘
+# 真实驱动 EDA：建工程 → 找原理图 → 激活图页 → 放元件 → DRC → 导出 BOM
 python -m wish2hw "锂电池供电的555呼吸灯板，Type-C充电，周期2秒" --backend lceda --out out/eda
 ```
 
-一次真实运行的实际回报（非示意）：
+一次真实运行的实际回报（非示意，2026-12-05 实测）：
 
 ```json
 {
   "backend": "lceda",
   "simulated": false,
-  "project_uuid": "e51dfc9e7983480eab3e7da6a2b965da",
-  "schematic_uuid": "34e010ba35eecd6d",
-  "steps": ["createProject", "writeArtifacts", "openProject", "createSchematic"],
-  "written": [
-    { "name": "bom.csv", "ok": true },
-    { "name": "eda_project.json", "ok": true }
-  ]
+  "project_uuid": "c163ba3275ed46198986905a514784bc",
+  "schematic_uuid": "79516c3b72dffae3",
+  "steps": ["createProject", "writeArtifacts", "openProject", "findSchematic",
+            "openPage", "placeComponents", "schDrc", "getBomFile"],
+  "placed_count": 15,
+  "planned_count": 15,
+  "eda_bom": { "name": "wish2hw_bom.csv", "size": 1742 }
 }
 ```
+
+关键变化：**15/15 元件全部落入原理图**，位号由 EDA 自动分配；`getBomFile` 从"空"变成 **1742 字节真实内容**。
 
 调用链（全部为编辑器内真实 API）：
 
@@ -145,9 +147,14 @@ python -m wish2hw "锂电池供电的555呼吸灯板，Type-C充电，周期2秒
 | 执行代码 | `lceda-pro invoke --session <id> --code-file <js>` | 源码在编辑器命令空间内运行 |
 | 建工程 | `eda.dmt_Project.createProject(友好名, …)` | 返回工程 UUID，`undefined` 即失败 |
 | 打开工程 | `eda.dmt_Project.openProject(uuid)` + `waitForReady()` | 未打开工程时原理图接口无上下文 |
-| 建原理图 | `eda.dmt_Schematic.createSchematic()` | 返回原理图 UUID |
-| 工件落盘 | `eda.sys_FileSystem.saveFileToFileSystem(目录, Blob, 文件名)` | 端反斜杠识别为目录 |
-| 导出 BOM | `eda.sch_ManufactureData.getBomFile(名, 'csv')` | 原理图无元件时为空 |
+| 找原理图 | `eda.dmt_Schematic.getAllSchematicsInfo()` **轮询** | 工程创建后原理图异步出现，立即查为空 |
+| 激活图页 | `eda.dmt_EditorControl.openDocument(图页UUID, splitScreenId)` + `waitForDocumentReady` | **必须传图页 UUID**；`splitScreenId` 取自 `getSplitScreenTree().id` |
+| 搜器件 | `eda.lib_Device.search(词, 系统库UUID, …)` + **重试** | 库索引冷启动约 3–4 秒，就绪标志早于索引可用 |
+| 放元件 | `eda.sch_SourcePrimitiveComponent.add({…})` | 源数据层，不依赖界面渲染；返回 `{primitiveId, designator}` |
+| 连线 | `eda.sch_SourcePrimitiveWire.add({line, net})` | 接口已验证可用，但需引脚坐标（见限制） |
+| 原理图 DRC | `eda.sch_Drc.check(true, false, false)` | 返回布尔，语义待确认 |
+| 工件落盘 | `eda.sys_FileSystem.saveFileToFileSystem(目录, Blob, 文件名)` | 正斜杠路径；须在建工程前调用 |
+| 导出 BOM | `eda.sch_ManufactureData.getBomFile(名, 'csv')` | **元件落地后才有内容**（实测 15 元件 → 1742 字节） |
 | 关闭会话 | `lceda-pro session close --session <id> --destroy` | 避免无界面进程堆积 |
 
 ### 踩过的坑（均为实测结论，写进代码注释）
@@ -157,13 +164,20 @@ python -m wish2hw "锂电池供电的555呼吸灯板，Type-C充电，周期2秒
 3. **目录串用正斜杠**：同样路径用 `\` 拼接会被判失败，`/` 稳定成功。Windows 上也不例外。
 4. **C 盘文档目录默认不可写**：`C:\Users\<user>\Documents\...` 返回 `false`；D 盘可写。本工具所有输出默认落 D 盘。
 5. **`getProjectsPaths` 在在线环境下不可用**：报"非半、全离线客户端环境无法调用本接口"。要拿本地工程目录路径需切半离线/全离线模式。
+6. **库就绪标志不可信**：`lib_LibrariesList.getLibrariesReadyState()` 立刻返回 `"ready"`，但此时 `lib_Device.search` 仍抛 `DOCUMENT_NOT_READY`。只能**重试搜索**（实测第 5 次、约 3.3 秒才成功）。
+7. **业务层放置 API 在 headless 下必超时**：`eda.sch_PrimitiveComponent.create(...)` 30 秒一个都不返回，因为它依赖文档渲染。改用**源数据层** `eda.sch_SourcePrimitiveComponent.add(options)`，不碰 UI。
+8. **必须激活图页才能放置**：不调 `openDocument` 会报 `原理图不存在` 或"请先调用 openDocument 激活目标图页"。且 `openDocument` 要传**图页 UUID**（来自 `getAllSchematicsInfo()[i].page[0].uuid`），传原理图 UUID 会拿不到就绪状态。
+9. **原理图是异步出现的**：建工程后立刻 `getAllSchematicsInfo()` 得到 `[]`，需轮询（实测 1–2 次、约 1.4 秒）。
+10. **`createSchematic(boardName)` 传具体板名会返回 `null`**：不传参才成功。
 
 ## 已知限制
 
 - 解析器为规则实现，覆盖常见电源/定时/传感器场景；未覆盖的表述会进入 `unknown_terms`，不臆造。
 - 目前只做"直流电源 + 定时 + 数字外设"类板卡，不含射频、电机驱动、高压隔离。
-- **工程与原理图为 EDA 真实对象**；`bom.csv` 由本工具选型结果生成（非 EDA 导出）。原理图尚无元件放置，因此 `getBomFile` 为空 —— 元件自动放置是下一阶段目标。
-- `mock` 后端的 `manufacturing/` 为链路验证用模拟文件，**不可直接下单**；真实 Gerber 需在元件与布线完成后由 `pcb_ManufactureData` 导出。
+- **工程、原理图、元件均为 EDA 真实对象**，元件 15/15 落地，EDA 侧可导出真实 BOM。
+- **自动连线尚未实现**：`getAllPinsByPrimitiveId` 在 headless 下返回 `undefined`，拿不到引脚锚点坐标。不猜坐标硬连（会把错误网络短接），代码中 `wires` 留空并如实标注。
+- **原理图 DRC 返回值语义未确认**：稳定返回 `false`，未确认是"无违规"还是"未执行"，因此暂不宣称"DRC 通过"。
+- 尚未转 PCB 与导出真实 Gerber；`mock` 后端的 `manufacturing/` 为链路验证用模拟文件，**不可直接下单**。
 - 成本为小批量估算，不含 PCB 与 SMT 加工费。
 
 
