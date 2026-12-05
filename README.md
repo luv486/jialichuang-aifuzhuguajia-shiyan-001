@@ -84,7 +84,7 @@ DesignSpec           统一的中间表示（板型/功能/接口/电源/约束�
    ├─ verify.py      10 条电气/可制造性规则，输出证据数值
    └─ backends.py    后端可插拔
                         ├─ MockBackend   离线，产出结构化模拟制造文件
-                        └─ LcedaBackend  探测安装路径/版本，驱动 EDA CLI
+                        └─ LcedaBackend  真实驱动 EDA CLI（建工程/建原理图/落盘）
 ```
 
 设计要点：
@@ -109,24 +109,63 @@ DesignSpec           统一的中间表示（板型/功能/接口/电源/约束�
 | R09 | I2C 总线需要 SDA/SCL 两个上拉 |
 | R10 | BOM 成本估算与约束上限比对 |
 
-## EDA 后端接入（进行中）
+## EDA 后端接入（已打通真机链路）
 
-`LcedaBackend` 已实现安装路径探测与版本门禁：
+官方 CLI 内置于嘉立创EDA专业版客户端（**v4.1.70+**，推荐 v4.1.118+）。本项目已在本机 **v4.1.126** 上跑通真实链路，不依赖任何记忆中的接口 —— 所有命令与 API 签名均以本机 `--help` / `doc api` 实际输出为准。
 
 ```bash
+# 探测客户端、版本与 CLI 就绪状态
 python -m wish2hw --probe
+
+# 真实驱动 EDA：建工程 → 建原理图 → 工件落盘
+python -m wish2hw "锂电池供电的555呼吸灯板，Type-C充电，周期2秒" --backend lceda --out out/eda
 ```
 
-官方 CLI 要求嘉立创EDA专业版 **v4.1.70+**（推荐 v4.1.118+；Source API 需 4.1.83+，落盘等待 4.1.106+，画布一致性 4.1.118+）。本机当前 v3.2.149，**低于门槛**，因此工程生成链路暂由 `MockBackend` 承担，产物明确标注 `simulated: true`、不可投产。
+一次真实运行的实际回报（非示意）：
 
-升级客户端后，`backends.py` 会按 `--help` 实际发现的命令接入，不依赖记忆中的接口。
+```json
+{
+  "backend": "lceda",
+  "simulated": false,
+  "project_uuid": "e51dfc9e7983480eab3e7da6a2b965da",
+  "schematic_uuid": "34e010ba35eecd6d",
+  "steps": ["createProject", "writeArtifacts", "openProject", "createSchematic"],
+  "written": [
+    { "name": "bom.csv", "ok": true },
+    { "name": "eda_project.json", "ok": true }
+  ]
+}
+```
+
+调用链（全部为编辑器内真实 API）：
+
+| 环节 | API | 说明 |
+|---|---|---|
+| 起会话 | `lceda-pro open --headless true` | 隐藏窗口，返回 `sessionId` |
+| 执行代码 | `lceda-pro invoke --session <id> --code-file <js>` | 源码在编辑器命令空间内运行 |
+| 建工程 | `eda.dmt_Project.createProject(友好名, …)` | 返回工程 UUID，`undefined` 即失败 |
+| 打开工程 | `eda.dmt_Project.openProject(uuid)` + `waitForReady()` | 未打开工程时原理图接口无上下文 |
+| 建原理图 | `eda.dmt_Schematic.createSchematic()` | 返回原理图 UUID |
+| 工件落盘 | `eda.sys_FileSystem.saveFileToFileSystem(目录, Blob, 文件名)` | 端反斜杠识别为目录 |
+| 导出 BOM | `eda.sch_ManufactureData.getBomFile(名, 'csv')` | 原理图无元件时为空 |
+| 关闭会话 | `lceda-pro session close --session <id> --destroy` | 避免无界面进程堆积 |
+
+### 踩过的坑（均为实测结论，写进代码注释）
+
+1. **会话刚打开时用户上下文未就绪**：此时调 `createProject` 会抛 `Cannot read properties of undefined (reading 'username')`。解法是先用只读接口预热轮询，再对 `createProject` 做重试；直接把它当致命错误会误判。
+2. **`saveFileToFileSystem` 的允许范围会变**：未打开工程时可写任意用户目录；一旦 `openProject`，写入范围收窄到工程工作区，外部目录一律返回 `false`。所以**工件落盘必须排在建工程之前**。
+3. **目录串用正斜杠**：同样路径用 `\` 拼接会被判失败，`/` 稳定成功。Windows 上也不例外。
+4. **C 盘文档目录默认不可写**：`C:\Users\<user>\Documents\...` 返回 `false`；D 盘可写。本工具所有输出默认落 D 盘。
+5. **`getProjectsPaths` 在在线环境下不可用**：报"非半、全离线客户端环境无法调用本接口"。要拿本地工程目录路径需切半离线/全离线模式。
 
 ## 已知限制
 
 - 解析器为规则实现，覆盖常见电源/定时/传感器场景；未覆盖的表述会进入 `unknown_terms`，不臆造。
 - 目前只做"直流电源 + 定时 + 数字外设"类板卡，不含射频、电机驱动、高压隔离。
-- 本版本尚未生成真实 `.eprj3` 工程；`manufacturing/` 为链路验证用的模拟文件，**不可直接下单**。
+- **工程与原理图为 EDA 真实对象**；`bom.csv` 由本工具选型结果生成（非 EDA 导出）。原理图尚无元件放置，因此 `getBomFile` 为空 —— 元件自动放置是下一阶段目标。
+- `mock` 后端的 `manufacturing/` 为链路验证用模拟文件，**不可直接下单**；真实 Gerber 需在元件与布线完成后由 `pcb_ManufactureData` 导出。
 - 成本为小批量估算，不含 PCB 与 SMT 加工费。
+
 
 ## 目录结构
 
