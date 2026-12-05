@@ -45,6 +45,18 @@ def _write_plan_md(spec, plan, path: Path):
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _parse_fault(text: str | None) -> dict | None:
+    """把 `U1.1=VOUT` 解析成 {ref, pinNumber, net}。自测用，解析失败就当没传。"""
+    if not text or "=" not in text or "." not in text:
+        return None
+    left, net = text.split("=", 1)
+    ref, pin = left.split(".", 1)
+    ref, pin, net = ref.strip(), pin.strip(), net.strip()
+    if not (ref and pin and net):
+        return None
+    return {"ref": ref, "pinNumber": pin, "net": net}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="wish2hw", description="许愿式硬件开发：一句话生成可校验的电路设计")
     ap.add_argument("wish", nargs="?", help="自然语言需求，例如：锂电池供电的555呼吸灯板，Type-C 充电")
@@ -58,6 +70,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="own=自研网格对齐布线（默认）；auto=EDA 自动布线（仅对照实验）")
     ap.add_argument("--stub", type=int, default=20,
                     help="引脚逃逸段长度（原理图单位，会向下取到 5 的倍数，默认 20）")
+    ap.add_argument("--no-repair", action="store_true",
+                    help="关闭自愈：引脚复核发现错接时不再自动删除重画（默认开启）")
+    ap.add_argument("--fault", metavar="REF.PIN=NET",
+                    help="自测用：在某引脚上注入一个别的网络的符号，制造错接，用来自证自愈有效")
     args = ap.parse_args(argv)
 
     if args.probe:
@@ -102,7 +118,9 @@ def main(argv: list[str] | None = None) -> int:
             backend_note = msg
         else:
             artifacts = backend.generate(spec, bom, out,
-                                         route_mode=args.route_mode, stub=args.stub)
+                                         route_mode=args.route_mode, stub=args.stub,
+                                         repair=not args.no_repair,
+                                         fault=_parse_fault(args.fault))
     except BackendError as exc:
         backend_note = str(exc)
 
@@ -262,6 +280,15 @@ def main(argv: list[str] | None = None) -> int:
                                   f"{len(miss)} 处不符")
                             for m in miss[:6]:
                                 print(f"  ! {m}")
+                    rp2 = artifacts.get("repair") or {}
+                    if rp2.get("deleted") or rp2.get("drawn"):
+                        print(f"自愈：{rp2.get('before')} → {rp2.get('after')} 个引脚对上"
+                              f"（{rp2.get('rounds')} 轮；删 {len(rp2.get('deleted') or [])} 处、"
+                              f"重画 {len(rp2.get('drawn') or [])} 处）")
+                        for n in (rp2.get("notes") or [])[:5]:
+                            print(f"  - {n}")
+                    if artifacts.get("fault_injected"):
+                        print(f"  ! 已注入故障（自测）：{artifacts['fault_injected']}")
                     for miss in (artifacts.get("net_rules_missed") or [])[:6]:
                         print(f"  - 未接入 {miss}")
                     if artifacts.get("auto_route_error"):

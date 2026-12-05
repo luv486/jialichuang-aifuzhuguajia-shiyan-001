@@ -542,6 +542,10 @@ try {
   // 引脚落点清单：{ref, pinNumber, net}。布线器按网络聚合这些落点算走线，
   // 位号必须用 ref（BOM 位号）而不是 designator，因为元件几何也是按 ref 索引的。
   const pinNetList = [];
+  // 引脚 -> 期望网络：自愈阶段靠它判断"这个脚本来该接什么"，也是复核的唯一标准
+  const ruleNet = {};
+  // 引脚绝对坐标（自愈用；只在路由阶段取得到，所以先存一份）
+  let geoKeep = null;
   if (rules.length && okCount) {
     await refreshDocs();
     try {
@@ -648,6 +652,18 @@ try {
           }
           out.geoComps = geoComps.length;
           out.geoMissed = geoMissed;
+
+          // 自愈用：引脚绝对坐标 + 期望网络（规则里没有就记 null，重画时跳过）
+          for (const e2 of pinNetList) ruleNet[e2.ref + '.' + e2.pinNumber] = e2.net;
+          const pinsNeed = [];
+          for (const c of geoComps) {
+            for (const pz of (c.pins || [])) {
+              const kz = String(pz.pinNumber);
+              pinsNeed.push({ ref: c.ref, pinNumber: kz, x: pz.x, y: pz.y,
+                              net: ruleNet[c.ref + '.' + kz] || null });
+            }
+          }
+          geoKeep = pinsNeed;
 
           const byNet = {};
           for (const it of pinNetList) {
@@ -849,42 +865,251 @@ try {
   // ---- 引脚网络复核 ----
   // 导线数量对、标签数量对，都不等于脚真的接对了：同一批实测里出现过"覆盖 8/8 但
   // 26 个引脚有 20 个被串成 COMP"的情况。唯一的真证据是把网表里每个引脚实际的网络名，
-  // 和预期规则逐条比对。这里只判读、不修改。
+  // 和预期规则逐条比对。抽成函数是因为自愈前后各要跑一次。
+  const runPinCheck = async () => {
+    await refreshDocs();
+    await sleep(800);
+    const nlRaw2 = peelVal(await eda.sch_Netlist.getNetlist('JLCEDA'));
+    let nl2 = nlRaw2;
+    if (typeof nl2 === 'string') nl2 = JSON.parse(nl2);
+    const byDesig = {};
+    for (const ck in ((nl2 && nl2.components) || {})) {
+      const cc = nl2.components[ck] || {};
+      const dg2 = (cc.props && cc.props.Designator) || null;
+      if (!dg2) continue;
+      const m2 = {};
+      const pm2 = cc.pinInfoMap || {};
+      for (const pn2 in pm2) m2[String(pn2)] = String((pm2[pn2] || {}).net || '');
+      byDesig[dg2] = m2;
+    }
+    let hit = 0;
+    const bad = [];
+    const items = [];
+    const actual = {};
+    for (const ent of pinNetList) {
+      const dgk = desigOf[ent.ref];
+      const kk = ent.ref + '.' + ent.pinNumber;
+      if (!dgk || !byDesig[dgk]) { bad.push(kk + '（网表里没有这个器件）'); continue; }
+      const got = byDesig[dgk][ent.pinNumber];
+      actual[kk] = got === undefined ? null : got;
+      if (got === undefined) { bad.push(kk + '（网表里没有这个引脚）'); continue; }
+      if (String(got) === String(ent.net)) { hit++; continue; }
+      bad.push(kk + ' 期望 ' + ent.net + '，实得 ' + (got || '空'));
+      items.push({ ref: ent.ref, pinNumber: String(ent.pinNumber),
+                   expect: String(ent.net), actual: String(got || '') });
+    }
+    return { total: pinNetList.length, matched: hit, mismatched: bad, items, actual };
+  };
+
+  // ---- 故障注入（自测用，正常运行为 null）----
+  // 只有这样才能证明自愈是真在工作：人为在某引脚上放一个别的网络的符号，制造错接，
+  // 再让自愈把它救回来。没有这条，"自愈"永远没有失败样本可验。
+  if (CFG.fault && CFG.fault.ref && CFG.fault.net) {
+    try {
+      const fp = (geoKeep || []).find((q) => q.ref === CFG.fault.ref &&
+        String(q.pinNumber) === String(CFG.fault.pinNumber));
+      if (fp) {
+        const fk = WISH2HW_ROUTER.flagKindOf(CFG.fault.net) || 'pwr';
+        await eda.sch_PrimitiveComponent.createNetFlag(
+          fk === 'gnd' ? 'Ground' : 'Power', CFG.fault.net, fp.x, fp.y, 270, false);
+        out.faultInjected = CFG.fault.ref + '.' + CFG.fault.pinNumber + ' <- ' + CFG.fault.net;
+        await refreshDocs();
+        await sleep(1000);
+      }
+    } catch (e) { out.faultErr = String((e && e.message) || e).slice(0, 120); }
+  }
+
   out.stage = 'pinCheck';
+  let pc0 = null;
   if ((CFG.routeMode || 'own') !== 'auto' && pinNetList.length) {
     try {
-      await refreshDocs();
-      await sleep(800);
-      const nlRaw2 = peelVal(await eda.sch_Netlist.getNetlist('JLCEDA'));
-      let nl2 = nlRaw2;
-      if (typeof nl2 === 'string') nl2 = JSON.parse(nl2);
-      const byDesig = {};
-      for (const ck in ((nl2 && nl2.components) || {})) {
-        const cc = nl2.components[ck] || {};
-        const dg2 = (cc.props && cc.props.Designator) || null;
-        if (!dg2) continue;
-        const m2 = {};
-        const pm2 = cc.pinInfoMap || {};
-        for (const pn2 in pm2) m2[String(pn2)] = String((pm2[pn2] || {}).net || '');
-        byDesig[dg2] = m2;
-      }
-      let hit = 0;
-      const bad = [];
-      const actual = {};
-      for (const ent of pinNetList) {
-        const dgk = desigOf[ent.ref];
-        const kk = ent.ref + '.' + ent.pinNumber;
-        if (!dgk || !byDesig[dgk]) { bad.push(kk + '（网表里没有这个器件）'); continue; }
-        const got = byDesig[dgk][ent.pinNumber];
-        actual[kk] = got === undefined ? null : got;
-        if (got === undefined) { bad.push(kk + '（网表里没有这个引脚）'); continue; }
-        if (String(got) === String(ent.net)) hit++; 
-        else bad.push(kk + ' 期望 ' + ent.net + '，实得 ' + (got || '空'));
-      }
-      out.pinCheck = { total: pinNetList.length, matched: hit, mismatched: bad.slice(0, 20) };
-      out.pinNets = actual;
+      pc0 = await runPinCheck();
+      out.pinCheck = { total: pc0.total, matched: pc0.matched, mismatched: pc0.mismatched.slice(0, 20) };
+      out.pinNets = pc0.actual;
       out.steps.push('pinCheck');
     } catch (e) { out.pinCheckErr = String((e && e.message) || e).slice(0, 200); }
+  }
+
+  // ---- 自愈：把错接的引脚救回来 ----
+  // 依据是实测出来的两条硬事实（`tmp/probe_live.js`，EDA v4.1.126）：
+  //   - 业务层 `sch_PrimitiveWire.modify` 是空转：返回新几何，读回仍是原坐标 → 不能改，只能删。
+  //   - 业务层 `sch_PrimitiveWire.delete([id])` 返回 true，getAll 归零，save 后仍为 0 → 真能删。
+  // 所以修复策略是「删掉造成串网的那件东西 + 在空位重画」，而不是就地修改。
+  // 每轮修完立刻重跑引脚复核；有改善才继续，没改善就停下来如实报告（不假装成功）。
+  if (CFG.repair !== false && pc0 && pc0.items.length) {
+    out.stage = 'repair';
+    const rep = { rounds: 0, before: pc0.matched, after: pc0.matched,
+                  deleted: [], drawn: [], notes: [] };
+    const G = CFG.grid || 5;
+    const PW = (CFG.page && CFG.page.w) || 1169;
+    const PH = (CFG.page && CFG.page.h) || 826;
+    const PINS = geoKeep || [];
+    const ruleNetOf = (ref, pin) => ruleNet[ref + '.' + pin] || null;
+    const pinAt = (x, y) => {
+      for (const q of PINS) { if (q.x === x && q.y === y) return q; }
+      return null;
+    };
+    // 画一段「引脚 -> 空位」的短线并命名。电源网用同名符号，信号网用同名标签。
+    const coverPin = async (pin, net, skipXY) => {
+      const kind = WISH2HW_ROUTER.flagKindOf(net);
+      for (const d of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+        for (let step = 1; step <= 3; step++) {
+          const x = pin.x + d[0] * G * step;
+          const y = pin.y + d[1] * G * step;
+          if (x < 20 || x > PW - 20 || y < 20 || y > PH - 20) continue;
+          if (skipXY && skipXY.has(x + ',' + y)) continue;
+          let busy = false;
+          for (const q of PINS) { if (q.x === x && q.y === y) { busy = true; break; } }
+          if (busy) continue;
+          try {
+            await eda.sch_PrimitiveWire.create([pin.x, pin.y, x, y], kind ? net : '');
+          } catch (e) { rep.notes.push(net + ' 重画失败：' + String((e && e.message) || e).slice(0, 80)); continue; }
+          if (kind) {
+            const type = kind === 'gnd' ? 'Ground' : 'Power';
+            const rot = WISH2HW_ROUTER.rotOf(d);
+            try {
+              const fl = await eda.sch_PrimitiveComponent.createNetFlag(type, net, x, y, rot, false);
+              out.flagAdded.push({ net, type, kind, x, y, rotation: rot,
+                primitiveId: fl && typeof fl.getState_PrimitiveId === 'function' ? fl.getState_PrimitiveId() : null });
+            } catch (e) { rep.notes.push(net + ' 符号重建失败'); }
+          } else {
+            try {
+              const lr = peelVal(await eda.sch_SourcePrimitiveAttribute.addNetLabel(
+                Object.assign({}, base, { net, x, y })));
+              out.labelAdded.push({ net, x, y, primitiveId: (lr && lr.primitiveId) || null });
+            } catch (e) { rep.notes.push(net + ' 标签重建失败'); }
+          }
+          rep.drawn.push(net + '@' + pin.ref + '.' + pin.pinNumber + '->' + x + ',' + y);
+          return true;
+        }
+      }
+      rep.notes.push(net + ':' + pin.ref + '/' + pin.pinNumber + ' 四周无空位，无法重画');
+      return false;
+    };
+
+    for (let round = 1; round <= 2; round++) {
+      rep.rounds = round;
+      await refreshDocs();
+      await sleep(500);
+      // 取一次现有对象（几何要完整，读回里的 line 是截断过的，不能用来判覆盖）
+      const wireGeo = [];
+      try {
+        const wl = await eda.sch_PrimitiveWire.getAll();
+        for (const w of (Array.isArray(wl) ? wl : [])) {
+          const id = w.getState_PrimitiveId ? w.getState_PrimitiveId() : null;
+          const net = w.getState_Net ? w.getState_Net() : null;
+          let line = w.getState_Line ? w.getState_Line() : [];
+          if (!Array.isArray(line)) line = [];
+          const pts = [];
+          for (let i = 0; i + 1 < line.length; i += 2) pts.push([line[i], line[i + 1]]);
+          wireGeo.push({ id, net: net || '', pts });
+        }
+      } catch (e) { rep.notes.push('读导线失败'); }
+
+      // 读一遍现存的全部接线对象。不依赖自己的记账：注入的/EDA 自己补的对象也要能认出来，
+      // 上一版就是因为只扫 out.flagAdded 而漏掉了注入的那个符号。
+      const readAll = async () => {
+        const wires = [];
+        try {
+          const wl = await eda.sch_PrimitiveWire.getAll();
+          for (const w of (Array.isArray(wl) ? wl : [])) {
+            const id = w.getState_PrimitiveId ? w.getState_PrimitiveId() : null;
+            const net = w.getState_Net ? w.getState_Net() : null;
+            let line = w.getState_Line ? w.getState_Line() : [];
+            if (!Array.isArray(line)) line = [];
+            const pts = [];
+            for (let i = 0; i + 1 < line.length; i += 2) pts.push([line[i], line[i + 1]]);
+            wires.push({ id, net: net || '', pts });
+          }
+        } catch (e) { rep.notes.push('读导线失败'); }
+        const flags = [], labels = [];
+        try {
+          const els = peelVal(await eda.sch_Document.getElementsInRegion(Object.assign({}, base, {
+            region: { minX: 10, minY: 10, maxX: PW - 10, maxY: PH - 10 } })));
+          const arr = Array.isArray(els) ? els : ((els && (els.elements || els.items)) || []);
+          for (const e of arr) {
+            const t = String(e.type || e.kind || '');
+            const id = e.primitiveId || e.id || null;
+            if (/NetFlag/i.test(t)) flags.push({ id, net: e.net || '', x: e.x, y: e.y });
+            else if (/NetLabel/i.test(t)) labels.push({ id, net: e.net || '', x: e.x, y: e.y });
+          }
+        } catch (e) { rep.notes.push('区域图元查询失败，只能按自有记录修'); }
+        return { wires, flags, labels };
+      };
+
+      const world = await readAll();
+      const pinXY = new Set(PINS.map((q) => q.x + ',' + q.y));
+
+      // 修复按「网络」走：同名标签会把整条网络绑成一个网，一个脚被污染整条网跟着变
+      // （实测：U1.1 放一个 VOUT 符号，4 个 SW 脚全部变成 VOUT）。
+      const netsFix = new Set();
+      for (const it of pc0.items) { netsFix.add(it.expect); if (it.actual) netsFix.add(it.actual); }
+
+      const pinsOfNet = (net) => PINS.filter((q) => ruleNetOf(q.ref, q.pinNumber) === net);
+      const delWire = async (id) => {
+        try { await eda.sch_PrimitiveWire.delete([id]); return true; } catch (e) { rep.notes.push('删线失败'); return false; }
+      };
+      const delFlag = async (id) => {
+        if (!id) return false;
+        try { await eda.sch_PrimitiveComponent.delete([id]); return true; } catch (e) { rep.notes.push('删符号失败'); return false; }
+      };
+      const delLabel = async (id) => {
+        if (!id) return false;
+        try { await eda.sch_PrimitiveAttribute.delete([id]); return true; } catch (e) {}
+        try { await eda.sch_PrimitiveAttribute.delete(id); return true; } catch (e) {}
+        rep.notes.push('标签删除失败（接口不接受 primitiveId）');
+        return false;
+      };
+
+      let fixedThisRound = 0;
+      for (const net of netsFix) {
+        const pins = pinsOfNet(net);
+        if (!pins.length) continue;
+        const pinKeys = new Set(pins.map((q) => q.x + ',' + q.y));
+        const endpointOnPin = (w) => (w.pts || []).filter((p) => pinKeys.has(p[0] + ',' + p[1])).length > 0;
+
+        // 1) 删掉这个网络的一切：符号、以本网络引脚为端点的线、以本网络命名的线、锚在这些点上的标签
+        for (const f of world.flags) {
+          if (String(f.net) === net && await delFlag(f.id)) rep.deleted.push('符号 ' + net + '@' + f.x + ',' + f.y);
+        }
+        for (const w of world.wires) {
+          const mine = String(w.net) === net || endpointOnPin(w) ||
+                       (w.pts || []).some((p) => pinKeys.has(p[0] + ',' + p[1]));
+          if (!mine) continue;
+          if (await delWire(w.id)) rep.deleted.push('导线 ' + (w.net || '无名') + ' ' + (w.pts[0] || []).join(','));
+        }
+        for (const l of world.labels) {
+          const onPin = pinKeys.has(l.x + ',' + l.y);
+          if (String(l.net) === net || onPin) {
+            if (await delLabel(l.id)) rep.deleted.push('标签 ' + net + '@' + l.x + ',' + l.y);
+          }
+        }
+        // 2) 整条网络重新铺一遍（每脚一格短线 + 符号/标签）
+        for (const q of pins) { if (await coverPin(q, net)) fixedThisRound++; }
+      }
+      await refreshDocs();
+      await sleep(800);
+      if (!fixedThisRound) { rep.notes.push('第 ' + round + ' 轮没有可修复项，停止'); break; }
+      await refreshDocs();
+      await sleep(1200);
+      let pc1 = null;
+      try { pc1 = await runPinCheck(); } catch (e) { rep.notes.push('复核失败'); break; }
+      rep.after = pc1.matched;
+      pc0 = pc1;
+      if (!pc1.items.length) break;
+      if (pc1.matched <= rep.before) { rep.notes.push('引脚复核没有改善，停止（不再盲目删改）'); break; }
+    }
+    out.repair = rep;
+    // 自愈会删掉并重建对象，计数口径要跟着刷新，否则会打出"16/13 个符号"这种自相矛盾的数
+    out.flagsAdded = (out.flagAdded || []).length;
+    out.labelsAdded = (out.labelAdded || []).length;
+    out.wireIds = null;
+    out.pinCheck = { total: pc0.total, matched: pc0.matched, mismatched: pc0.mismatched.slice(0, 20) };
+    out.pinNets = pc0.actual;
+    if (rep.deleted.length || rep.drawn.length) {
+      out.steps.push('repair');
+      try { await eda.sch_Document.save(); } catch (e) {}
+    }
   }
 
   out.stage = 'schDrc';
@@ -1304,7 +1529,8 @@ class LcedaBackend:
         return sorted({str(b.get("ref") or "") for b in bom} - covered)
 
     def generate(self, spec: DesignSpec, bom: list[dict[str, Any]], out_dir: Path,
-                 route_mode: str = "own", stub: int = 20) -> dict[str, Any]:
+                 route_mode: str = "own", stub: int = 20,
+                 repair: bool = True, fault: dict[str, Any] | None = None) -> dict[str, Any]:
         """route_mode: 'own' 走自研网格对齐布线；'auto' 退回 EDA autoRouting（仅对照实验用）。"""
         ok, msg = self.available()
         if not ok:
@@ -1355,6 +1581,10 @@ class LcedaBackend:
             # routeMode='auto' 时退回 EDA 的 autoRouting（只用于对照实验）。
             "netRules": net_rules,
             "routeMode": route_mode,
+            # 自愈开关：引脚复核发现错接后，删掉污染源并重画（--no-repair 可关）
+            "repair": bool(repair),
+            # 故障注入（自测用）：{"ref":"U1","pinNumber":"1","net":"VOUT"}
+            "fault": fault or None,
             # 原理图网格 5 单位（0.05in）；A4 横向约 1169×826
             "grid": 5,
             "stub": import_stub,
@@ -1452,6 +1682,8 @@ class LcedaBackend:
             "routes_planned": result.get("routesPlanned"),
             "route_label_only": result.get("routeLabelOnly"),
             "route_add_err": result.get("routeAddErr") or [],
+            "repair": result.get("repair"),
+            "fault_injected": result.get("faultInjected"),
             "pin_check": result.get("pinCheck"),
             "pin_check_error": result.get("pinCheckErr"),
             "pin_nets": result.get("pinNets") or {},
