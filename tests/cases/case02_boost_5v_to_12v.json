@@ -1,0 +1,16 @@
+{
+  "id": "case02_boost_5v_to_12v",
+  "name": "5V 转 12V / 1A 升压模块",
+  "wish": "5V输入转12V输出，输出电流1A的升压模块",
+  "expect": {
+    "board_type": "boost",
+    "functions_contains": ["boost"],
+    "input_voltage_v": 5.0,
+    "output_voltage_v": 12.0,
+    "output_current_a": 1.0,
+    "verdict": "PASS",
+    "bom_values_contains": ["MT3608", "SS34"],
+    "min_bom_items": 6
+  },
+  "notes": "验证升压拓扑：反馈分压按 Vout 反算，电感/肖特基自动选型。"
+}
