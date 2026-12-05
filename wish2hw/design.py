@@ -146,9 +146,13 @@ def build_bom(spec: DesignSpec) -> list[dict[str, Any]]:
         r1 = 100_000.0
         r2 = e24_nearest(r1 / ((vout or 12.0) / 0.6 - 1))
         bom += [_res("100k", "R_FB1", "反馈上分压"), _res(f"{r2/1000:g}k", "R_FB2", "反馈下分压（按 Vout 反算）")]
-        bom.append(_cap("100uF", 16.0, "C_IN", rail_in, package="1206"))
-        bom.append(_cap("100uF", 25.0, "C_OUT", rail_out, package="1206"))
-        bom[-1]["reason"] = "输出滤波，耐压按 2 倍降额"
+        # 1206 封装的 100uF MLCC 在库里只有 6.3V/10V，12V 轨过不了 2 倍降额。
+        # 实测有 10uF/25V 与 22uF/25V 的 1206 标准件（C3839999 / C2835562），
+        # 用它们替代，既不降额失守，也不用来源不明的 C99 扩展编号。
+        bom.append(_cap("10uF", 25.0, "C_IN", rail_in, package="1206"))
+        bom[-1]["reason"] = "输入滤波；1206 的 100uF 只有 6.3/10V，改用 10uF/25V 标准件满足降额"
+        bom.append(_cap("22uF", 25.0, "C_OUT", rail_out, package="1206"))
+        bom[-1]["reason"] = "输出滤波，12V 轨按 2 倍降额选 25V"
 
     # ---- 降压 ----
     if "buck" in fns:
@@ -180,8 +184,10 @@ def build_bom(spec: DesignSpec) -> list[dict[str, Any]]:
             r2 = e24_nearest(r1 / ((vout or 3.3) / 0.8 - 1))
             bom += [_res("100k", "R_FB1", "反馈上分压"),
                     _res(f"{r2/1000:g}k", "R_FB2", "反馈下分压（按 Vout 反算）")]
-            bom.append(_cap("100uF", 25.0, "C_IN", rail_in, package="1206"))
-            bom[-1]["reason"] = "输入滤波，12V 输入按 25V 耐压降额"
+            # 同上：1206 的 100uF 只有 6.3/10V，实际买不到 25V 件；
+            # 10uF/25V（C3839999）是 MP1584 输入滤波的常规配置，降额才真成立。
+            bom.append(_cap("10uF", 25.0, "C_IN", rail_in, package="1206"))
+            bom[-1]["reason"] = "输入滤波；1206 的 100uF 只有 6.3/10V，改用 10uF/25V 标准件满足降额"
             bom.append(_cap("22uF", 10.0, "C_OUT", rail_out, package="0805"))
             # 自举电容与 COMP 补偿网络是 MP1584 的必接项：缺 BST 电容上管驱动不了，
             # 缺 COMP 补偿环路不稳。两者都跨在非电源轨上，接线规则里要单独给网络名。

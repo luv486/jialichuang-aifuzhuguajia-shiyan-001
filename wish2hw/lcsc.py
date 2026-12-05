@@ -122,12 +122,25 @@ CAP_LCSC = {
     ("10uF", "0805"): ("C15850", 25.0),    # CL21A106KAYNNNE  25V  Basic
     ("10uF", "0402"): ("C962143", 10.0),   # CC0402MRX5R6BB106 10V
     ("10nF", "0402"): ("C327415", 50.0),   # CC0402KRX7R9BB103P 50V
+    # 12V 输入滤波的降额件（2026-12-06 库核验）：
+    # 1206 封装的 100uF MLCC 库里全是 6.3V/10V，过不了 2 倍降额；
+    # 10uF/22uF 的 25V 1206 是真实可取的标准件，用它们做输入/输出滤波。
+    ("10uF", "1206"): ("C3839999", 25.0),  # CGA5L1X8L1E106K160AE 10uF 25V
+    ("22uF", "1206"): ("C2835562", 25.0),  # C1206X6S226M250NT 22uF 25V
+    # 真需要 100uF 且要 25V 降额时，只能用贴片电解（体积更大、有极性）。
+    # 键用库里真实的 Supplier Footprint 字符串，不用"1206"冒充。
+    # 注意键要与 _norm_pkg 的归一化结果一致（库里写作 SMD,D6.3xL7.7mm）
+    ("100uF", "SMD,D6.3XL7.7MM"): ("C970685", 25.0),    # RVT1E101M0607 100uF 25V
+    ("22uF", "0805"): ("C54916823", 25.0),             # CC0805X5R25V226MN 22uF 25V
 }
 
 # 高耐压替身：同一 (值, 封装) 下耐压更高的件。基础库 0402/100nF 只有 16V，
 # 放到 12V 轨上过不了 2 倍降额（自举电容跨在 VIN 上），这时必须换 50V 件。
 CAP_LCSC_HV = {
     ("100nF", "0402"): ("C110251", 50.0),  # 0402B104K500NT 100nF 50V X7R
+    ("10uF", "1206"): ("C2835506", 35.0),  # C1206X7R106K350NT 10uF 35V
+    ("22uF", "1206"): ("C2835503", 35.0),  # C1206X5R226M350NT 22uF 35V
+    ("100uF", "SMD,D6.3XL7.7MM"): ("C51139772", 50.0),  # SVC1H101M0607 100uF 50V
 }
 
 # 有源件/连接器/磁性件：按器件名关键字匹配（顺序敏感，先匹配先返回）
@@ -193,9 +206,15 @@ def resolve(item: dict[str, Any]) -> dict[str, Any]:
         hv = CAP_LCSC_HV.get((value, pkg_n))
         note = ""
         # 耐压是硬约束：表内默认件耐压不够时，换同封装的高耐压件
-        if hit and need and hit[1] < need and hv and hv[1] >= need:
-            hit = hv
-            note = f"{value} {pkg_n}，需 ≥{need:g}V，选高耐压件 {hv[1]:g}V"
+        if hit and need and hit[1] < need:
+            if hv and hv[1] >= need:
+                hit = hv
+                note = f"{value} {pkg_n}，需 ≥{need:g}V，选高耐压件 {hv[1]:g}V"
+            else:
+                # 不静默放行：没有同封装高压替身时把风险写进 lcsc_note，
+                # 后端还会按耐压门槛再拦一次（voltOk），但人必须能看到缺什么。
+                note = (f"警告：{value} {pkg_n} 表内件仅 {hit[1]:g}V，低于需求 {need:g}V，"
+                        "且无同封装高压替身；请换封装或人工确认耐压")
         if hit:
             out["lcsc"], rated = hit
             out["lcsc_via"] = "table"
