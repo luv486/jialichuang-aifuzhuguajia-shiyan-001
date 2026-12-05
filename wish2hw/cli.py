@@ -109,7 +109,19 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  - [{c['level']}] {c['rule']}: {c['detail']}")
         print(f"产物：{out.resolve()}（spec.json / bom.csv / checks.json / plan.md）")
         if artifacts:
-            print(f"制造文件：{artifacts['gerber_dir']}（mock 模拟，不可投产）")
+            if artifacts.get("gerber_dir"):
+                print(f"制造文件：{artifacts['gerber_dir']}（mock 模拟，不可投产）")
+            if artifacts.get("backend") == "lceda":
+                steps = ", ".join(artifacts.get("steps") or [])
+                print(f"EDA 工程：{artifacts.get('project_uuid')} · 原理图 {artifacts.get('schematic_uuid')}")
+                print(f"元件放置：{artifacts.get('placed_count')}/{artifacts.get('planned_count')} 成功（步骤 {steps}）")
+                for f in (artifacts.get("placed_failed") or [])[:8]:
+                    print(f"  - 未放置 {f['ref']}（{f['key']}）：{f['err']}")
+                if artifacts.get("eda_bom"):
+                    b = artifacts["eda_bom"]
+                    print(f"EDA 导出 BOM：{b.get('name')}，{b.get('size')} 字节（真实内容）")
+                if artifacts.get("drc") is not None:
+                    print(f"原理图 DRC 返回：{artifacts['drc']}")
         if backend_note:
             print(f"后端提示：{backend_note}")
 
