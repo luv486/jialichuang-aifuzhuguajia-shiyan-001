@@ -185,18 +185,112 @@ try {
   out.ready = await eda.dmt_Project.waitForReady();
   out.steps.push('openProject');
 
-  out.stage = 'createSchematic';
-  const sch = await eda.dmt_Schematic.createSchematic();
-  out.schematicUuid = (sch === undefined || sch === null) ? null : String(sch);
-  out.steps.push('createSchematic');
+  out.stage = 'findSchematic';
+  // 工程创建后原理图是异步出现的：立即查通常返回空数组，必须轮询。
+  let schList = [];
+  for (let i = 0; i < 18; i++) {
+    try {
+      const si = await eda.dmt_Schematic.getAllSchematicsInfo();
+      if (si && si.length) { schList = si; out.schPollCount = i + 1; break; }
+    } catch (e) { out.schPollErr = String((e && e.message) || e).slice(0, 150); }
+    await sleep(700);
+  }
+  if (!schList.length) { out.error = '工程内没有可用原理图'; out.stage = 'findSchematic'; return out; }
+  const sch0 = schList[0];
+  const page0 = (sch0.page && sch0.page[0]) || null;
+  out.schematicUuid = sch0.uuid || null;
+  out.schematicName = sch0.name || null;
+  out.pageName = page0 ? page0.name : null;
+  out.pageUuid = page0 ? page0.uuid : null;
+  out.steps.push('findSchematic');
+
+  // 实测：放置类 API 要求目标图页已激活。openDocument 必须传「图页 UUID」而不是原理图 UUID；
+  // splitScreenId 取自 getSplitScreenTree().id（headless 下为 editor-window-main）。
+  out.stage = 'openPage';
+  try {
+    const tree = await eda.dmt_EditorControl.getSplitScreenTree();
+    out.splitScreenId = (tree && tree.id) || null;
+    if (out.pageUuid && out.splitScreenId) {
+      out.openRet = await eda.dmt_EditorControl.openDocument(out.pageUuid, out.splitScreenId);
+      out.docReady = await eda.dmt_EditorControl.waitForDocumentReady(out.pageUuid, 25000);
+      out.steps.push('openPage');
+    }
+  } catch (e) { out.openPageErr = String((e && e.message) || e).slice(0, 200); }
+
+  // 器件搜索的候选优选：先精确同名，再前缀匹配，最后退回第一条。
+  const pickBest = (arr, key) => {
+    const k = String(key).toUpperCase();
+    for (const x of arr) { if (String(x.name || '').toUpperCase() === k) return x; }
+    for (const x of arr) { if (String(x.name || '').toUpperCase().indexOf(k) === 0) return x; }
+    return arr[0];
+  };
+
+  out.stage = 'placeComponents';
+  let libUuid = null;
+  try { libUuid = await eda.lib_LibrariesList.getSystemLibraryUuid(); }
+  catch (e) { out.libErr = String((e && e.message) || e).slice(0, 150); }
+  const base = { projectId: out.projectUuid, schematicName: out.schematicName, pageName: out.pageName };
+  const placed = [];
+  for (const d of (CFG.devices || [])) {
+    if (!out.docReady) { placed.push({ ref: d.ref, key: d.key, ok: false, err: '图页未就绪，跳过放置' }); continue; }
+    let dev = null;
+    // 库索引冷启动需数秒；getLibrariesReadyState() 返回 ready 早于索引可用，只能重试 search。
+    for (let k = 0; k < 20; k++) {
+      try {
+        const r = await eda.lib_Device.search(d.key, libUuid, undefined, undefined, 8, 1);
+        const arr = Array.isArray(r) ? r : (r && r.list) || [];
+        if (arr.length) { dev = pickBest(arr, d.key); out.lastSearchLoops = k + 1; break; }
+      } catch (e) { out.lastSearchErr = String((e && e.message) || e).slice(0, 120); }
+      await sleep(500);
+    }
+    if (!dev) { placed.push({ ref: d.ref, key: d.key, ok: false, err: '库中未找到该器件' }); continue; }
+    try {
+      const res = await eda.sch_SourcePrimitiveComponent.add(Object.assign({}, base, {
+        libraryUuid: dev.libraryUuid || libUuid, name: dev.name, x: d.x, y: d.y,
+      }));
+      const v = (res && res.value) || {};
+      placed.push({
+        ref: d.ref, key: d.key, device: dev.name || null, footprint: dev.footprintName || null,
+        primitiveId: v.primitiveId || null, designator: v.designator || null, ok: !!(v.primitiveId),
+      });
+    } catch (e) {
+      placed.push({ ref: d.ref, key: d.key, ok: false, err: String((e && e.message) || e).slice(0, 200) });
+    }
+  }
+  out.placed = placed;
+  const okCount = placed.filter((p) => p.ok).length;
+  out.placedCount = okCount;
+  if (okCount) out.steps.push('placeComponents');
+
+  out.stage = 'netlistWires';
+  const wires = [];
+  for (const w of (CFG.wires || [])) {
+    try {
+      const res = await eda.sch_SourcePrimitiveWire.add(Object.assign({}, base, { line: w.line, net: w.net }));
+      const v = (res && res.value) || {};
+      wires.push({ net: w.net, primitiveId: v.primitiveId || null, ok: !!(v.primitiveId) });
+    } catch (e) {
+      wires.push({ net: w.net, ok: false, err: String((e && e.message) || e).slice(0, 160) });
+    }
+  }
+  out.wires = wires;
+  if (wires.some((w) => w.ok)) out.steps.push('netlistWires');
+
+  out.stage = 'schDrc';
+  try {
+    out.drc = await eda.sch_Drc.check(true, false, false);
+    out.steps.push('schDrc');
+  } catch (e) { out.drcErr = String((e && e.message) || e).slice(0, 220); }
 
   out.stage = 'getBomFile';
   try {
     const bf = await eda.sch_ManufactureData.getBomFile('wish2hw_bom', 'csv');
     out.edaBom = bf ? { name: bf.name || null, size: (typeof bf.size === 'number' ? bf.size : null) } : null;
+    if (out.edaBom) out.steps.push('getBomFile');
   } catch (e) { out.edaBomErr = String((e && e.message) || e).slice(0, 200); }
 
   out.stage = 'done';
+
 } catch (e) {
   out.error = String((e && e.message) || e).slice(0, 400);
 }
@@ -322,6 +416,24 @@ class LcedaBackend:
         return envelope.get("value") or {}
 
     # ---- 生成 ------------------------------------------------------------
+    @staticmethod
+    def _search_key(item: dict[str, Any]) -> str:
+        """把 BOM 行映射成元件库搜索关键词。
+
+        库里搜的是器件名/型号，不是我们的功能描述。规则：
+        - 阻容（RES / CAP 开头）用「型号/值」，如 5.1k、10uF
+        - LED 统一搜 LED（BOM 里写的是颜色+封装，库名不含"红色"）
+        - 其余取器件名第一段，如「NE555 定时器」→ NE555
+        """
+        part = str(item.get("part") or "").strip()
+        value = str(item.get("value") or "").strip()
+        head = part.split()[0] if part.split() else ""
+        if head.upper() in {"RES", "CAP", "电阻", "电容"}:
+            return value
+        if "LED" in part.upper():
+            return "LED"
+        return head or value
+
     def generate(self, spec: DesignSpec, bom: list[dict[str, Any]], out_dir: Path) -> dict[str, Any]:
         ok, msg = self.available()
         if not ok:
@@ -335,11 +447,27 @@ class LcedaBackend:
         # 工程名仅允许 a-zA-Z0-9-，友好名可含中文
         proj_name = f"wish2hw-{stamp}".replace("_", "-")
 
+        # 元件布局：5 列网格，间距留足，避免图元重叠（重叠会让 DRC 报错）
+        per_row = 5
+        devices = [
+            {
+                "ref": b["ref"],
+                "key": self._search_key(b),
+                "x": 150 + (i % per_row) * 220,
+                "y": 150 + (i // per_row) * 160,
+            }
+            for i, b in enumerate(bom)
+        ]
+
         cfg = {
             "name": friendly,
             "desc": f"{spec.title}（wish2hw 自动生成）",
             # 用正斜杠：实测 EDA 侧对反斜杠拼接的目录串返回 false，正斜杠稳定可写
             "outDir": out_dir.as_posix(),
+            "devices": devices,
+            # 连线的锚点需要元件引脚坐标，当前 API 未能在 headless 下返回引脚信息，
+            # 因此这里留空并如实标注，不用猜测的坐标硬连（会短接错误网络）。
+            "wires": [],
             "files": [
                 {"name": "bom.csv", "text": self._bom_csv(bom)},
                 {"name": "eda_project.json", "text": json.dumps({
@@ -349,6 +477,7 @@ class LcedaBackend:
                     "project_name": proj_name,
                     "board_type": spec.board_type,
                     "bom_items": len(bom),
+                    "devices_to_place": len(devices),
                 }, ensure_ascii=False, indent=2)},
             ],
         }
@@ -371,6 +500,9 @@ class LcedaBackend:
             # EDA 侧全数写失败不影响本工具交付（Python 已写入同目录），如实标注即可
             pass
 
+        placed = result.get("placed") or []
+        placed_ok = [p for p in placed if p.get("ok")]
+        placed_fail = [p for p in placed if not p.get("ok")]
         return {
             "backend": "lceda",
             "simulated": False,
@@ -379,12 +511,25 @@ class LcedaBackend:
             "project_name": proj_name,
             "friendly_name": friendly,
             "schematic_uuid": result.get("schematicUuid"),
+            "schematic_name": result.get("schematicName"),
+            "page_name": result.get("pageName"),
             "steps": result.get("steps"),
             "written": written,
+            "placed_count": len(placed_ok),
+            "planned_count": len(devices),
+            "placed": placed,
+            "placed_failed": [
+                {"ref": p.get("ref"), "key": p.get("key"), "err": p.get("err")}
+                for p in placed_fail
+            ],
+            "wires": result.get("wires") or [],
+            "drc": result.get("drc"),
+            "drc_error": result.get("drcErr"),
             "eda_bom": result.get("edaBom"),
             "eda_bom_note": None if result.get("edaBom") else
-                            "原理图尚无元件，EDA 侧 BOM 为空；bom.csv 内容由 wish2hw 选型结果计算",
-            "note": "工程与原理图为 EDA 真实对象；bom.csv 由本工具选型结果生成，非 EDA 导出。",
+                            "EDA 侧未导出 BOM（通常因原理图内没有元件）",
+            "wiring_note": "元件已放置；连线锚点需要引脚坐标，当前 headless 下未取得，故未自动连线",
+            "note": "工程、原理图、元件均为 EDA 真实对象；bom.csv 由本工具选型结果生成。",
         }
 
     @staticmethod
