@@ -183,6 +183,15 @@ def build_bom(spec: DesignSpec) -> list[dict[str, Any]]:
             bom.append(_cap("100uF", 25.0, "C_IN", rail_in, package="1206"))
             bom[-1]["reason"] = "输入滤波，12V 输入按 25V 耐压降额"
             bom.append(_cap("22uF", 10.0, "C_OUT", rail_out, package="0805"))
+            # 自举电容与 COMP 补偿网络是 MP1584 的必接项：缺 BST 电容上管驱动不了，
+            # 缺 COMP 补偿环路不稳。两者都跨在非电源轨上，接线规则里要单独给网络名。
+            # 自举电容跨在 VIN 上，按 1.5 倍降额选耐压：12V 轨要 50V 件（0402/100nF 基础库只有 16V）
+            bst_v = 16.0 if vin * 1.5 <= 16.0 else 50.0
+            bom.append(_cap("100nF", bst_v, "C_BST", vin))
+            bom[-1]["reason"] = "自举电容，跨接 BST-SW，驱动内部上管"
+            bom.append(_res("10k", "R_COMP", "COMP 补偿电阻"))
+            bom.append(_cap("10nF", 16.0, "C_COMP", 5.0))
+            bom[-1]["reason"] = "COMP 补偿电容，与 R_COMP 串联到地"
 
     # ---- 主控 / 显示 / 传感器 ----
     if "mcu" in fns:

@@ -721,64 +721,150 @@ class LcedaBackend:
     def _net_rules(bom: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """生成「位号 + 引脚名 -> 网络名」规则，供 EDA 侧注入网表。
 
-        引脚名取自元件库真实数据（本机实测采集）：
-        - NE555 / TP4056 等 IC 用电气名（VCC / GND / OUT / THRES …）
-        - 电阻电容等无源件引脚名就是 "1" / "2"，没有电气语义，故按位号角色分配
-        位号（ref）用的是 BOM 里的设计位号；EDA 会自动重排位号（实测电阻会被编成 U3），
-        因此注入前必须用放置返回的 designator 做映射，不能直接按 ref 匹配。
+        引脚名取自元件库真实数据（本机 v4.1.126 实测采集），不是照数据手册猜的：
+        - MT3608   SOT23-6：1=SW 2=GND 3=FB 4=EN 5=IN 6=NC
+        - MP1584EN SOIC-8-EP：1=SW 2=EN 3=COMP 4=FB 5=GND 6=FREQ 7=VIN 8=BST 9=EP
+        - AMS1117  SOT-223：1=ADJ(GND) 2=VOUT 3=VIN 4=VOUT
+        - SS34     SMA：1=K 2=A；功率电感：1/2；NE555：RST/RESET 两种写法都有
+        - LED 0805：引脚名是符号 "+"/"-"，名字匹配会退化，只能按引脚号（#1/#2）
+        位号用 BOM 的设计位号；EDA 会自动重排（电阻常被编成 U3），
+        故注入前必须用放置返回的 designator 映射，不能拿 ref 直接比。
 
-        当前规则集对应「555 呼吸灯」模板；扩展板型时按同样的表追加分支。
+        规则按「电源拓扑」分块：先看板上有哪颗主芯片，再决定接线。
+        曾经按位号平铺，导致升压板的 D1（肖特基）被 555 的 LED 规则连到 LED_A、
+        C_IN/C_OUT 被当成去耦电容接到 VBAT——所以拓扑判定必须是显式的 if 块。
         """
-        VBAT, GND, VBUS = "VBAT", "GND", "VBUS"
-        TIMING, DISCH, OUT_A, LED_A, PROG = "TIMING", "DISCH", "OUT_A", "LED_A", "PROG"
-        CC1, CC2 = "CC_1", "CC_2"
+        refs = {str(b.get("ref") or "") for b in bom}
+        parts = " ".join(str(b.get("part") or "") for b in bom).upper()
         rules: list[tuple[str, str, str]] = []
 
+        VBAT, VBUS, GND = "VBAT", "VBUS", "GND"
+        VIN, VOUT = "VIN", "VOUT"
+        SW, FB, BST, COMP, COMP_MID = "SW", "FB", "BST", "COMP", "COMP_RC"
+        TIMING, DISCH, OUT_A, LED_A, PROG = "TIMING", "DISCH", "OUT_A", "LED_A", "PROG"
+        CC1, CC2 = "CC_1", "CC_2"
+        SDA, SCL, VCC3 = "SDA", "SCL", "3V3"
+
+        # ---- 555 呼吸灯 ----
+        if "555" in parts:
+            for b in bom:
+                ref = str(b.get("ref") or "")
+                if "555" in str(b.get("part") or "").upper():
+                    # 不同 555 符号的复位脚名不一致（C504549 写 RESET，C7593 写 RST）
+                    rules += [
+                        (ref, "VCC", VBAT), (ref, "GND", GND), (ref, "RST|RESET", VBAT),
+                        (ref, "CONT", GND), (ref, "OUT", OUT_A),
+                        (ref, "TRIG", TIMING), (ref, "THRES", TIMING), (ref, "DISCH", DISCH),
+                    ]
+            for ref in ("BT1", "R1", "R2", "R3", "R_PROG", "C1"):
+                if ref not in refs or ref == "R_PROG":
+                    # R_PROG 属于充电块（见下），这里跳过，避免同一引脚被两条规则重复注入
+                    continue
+                if ref == "BT1":
+                    rules += [(ref, "1", VBAT), (ref, "2", GND)]
+                elif ref == "R1":
+                    rules += [(ref, "1", VBAT), (ref, "2", DISCH)]
+                elif ref == "R2":
+                    rules += [(ref, "1", DISCH), (ref, "2", TIMING)]
+                elif ref == "R3":
+                    rules += [(ref, "1", OUT_A), (ref, "2", LED_A)]
+                elif ref == "R_PROG":
+                    rules += [(ref, "1", PROG), (ref, "2", GND)]
+                elif ref == "C1":
+                    rules += [(ref, "1", TIMING), (ref, "2", GND)]
+            # 该板的其余电容都是电源去耦：一端在轨上、一端地
+            # （C4 在充电输入侧，由下面的充电块统一处理，不在这里重复注入）
+            for b in bom:
+                ref = str(b.get("ref") or "")
+                if ref.startswith("C") and ref not in ("C1", "C4"):
+                    rules += [(ref, "1", VBAT), (ref, "2", GND)]
+            if "D1" in refs:
+                # 实测（NCD0805R1 / C84256）：引脚名是 "+"/"-"，只能按引脚号：1=k、2=a
+                rules += [("D1", "#2", LED_A), ("D1", "#1", GND)]
+
+        # ---- Type-C 受电 + 锂电充电 ----
+        if "J1" in refs:
+            # Type-C 16P 的引脚名实测为 VBUS / GND / CC1 / CC2
+            rules += [("J1", "VBUS", VBUS), ("J1", "GND", GND),
+                      ("J1", "CC1", CC1), ("J1", "CC2", CC2),
+                      ("R_CC1", "1", CC1), ("R_CC1", "2", GND),
+                      ("R_CC2", "1", CC2), ("R_CC2", "2", GND)]
+        if "TP4056" in parts:
+            for b in bom:
+                ref = str(b.get("ref") or "")
+                if "TP4056" in str(b.get("part") or "").upper():
+                    rules += [
+                        (ref, "VCC", VBUS), (ref, "BAT", VBAT), (ref, "GND", GND),
+                        (ref, "PROG", PROG), (ref, "CE", VBUS), (ref, "TEMP", GND),
+                    ]
+            rules += [("R_PROG", "1", PROG), ("R_PROG", "2", GND)]
+            if "C4" in refs:
+                rules += [("C4", "1", VBUS), ("C4", "2", GND)]
+
+        # ---- 升压（MT3608）----
+        # 拓扑：VIN -> L1 -> SW，SW 经 D1 整流到 VOUT，FB 分压取自 VOUT，EN 拉高到 VIN
+        if "MT3608" in parts:
+            rules += [
+                ("U1", "IN", VIN), ("U1", "GND", GND), ("U1", "SW", SW),
+                ("U1", "EN", VIN), ("U1", "FB", FB),
+                ("L1", "1", VIN), ("L1", "2", SW),
+                ("D1", "A", SW), ("D1", "K", VOUT),
+                ("R_FB1", "1", VOUT), ("R_FB1", "2", FB),
+                ("R_FB2", "1", FB), ("R_FB2", "2", GND),
+                ("C_IN", "1", VIN), ("C_IN", "2", GND),
+                ("C_OUT", "1", VOUT), ("C_OUT", "2", GND),
+            ]
+
+        # ---- 降压（MP1584，非同步）----
+        # 拓扑：VIN -> SW，SW -> L1 -> VOUT，D1 续流（K 接 SW、A 接地），
+        # BST 自举电容跨在 BST-SW 之间，COMP 外接 RC 补偿。EP 焊盘必须接地。
+        elif "MP1584" in parts:
+            rules += [
+                ("U1", "VIN", VIN), ("U1", "GND", GND), ("U1", "SW", SW),
+                ("U1", "EN", VIN), ("U1", "FB", FB), ("U1", "BST", BST),
+                ("U1", "COMP", COMP),
+                ("U1", "#9", GND),
+                ("L1", "1", SW), ("L1", "2", VOUT),
+                ("D1", "K", SW), ("D1", "A", GND),
+                ("R_FB1", "1", VOUT), ("R_FB1", "2", FB),
+                ("R_FB2", "1", FB), ("R_FB2", "2", GND),
+                ("C_BST", "1", BST), ("C_BST", "2", SW),
+                ("R_COMP", "1", COMP), ("R_COMP", "2", COMP_MID),
+                ("C_COMP", "1", COMP_MID), ("C_COMP", "2", GND),
+                ("C_IN", "1", VIN), ("C_IN", "2", GND),
+                ("C_OUT", "1", VOUT), ("C_OUT", "2", GND),
+            ]
+
+        # ---- 降压（AMS1117 LDO）----
+        # SOT-223 有两个 VOUT 脚，靠名字只会匹配到第一个，所以四个脚全按引脚号定位
+        elif "AMS1117" in parts:
+            rules += [
+                ("U1", "#3", VIN), ("U1", "#2", VOUT), ("U1", "#4", VOUT), ("U1", "#1", GND),
+                ("C_IN", "1", VIN), ("C_IN", "2", GND),
+                ("C_OUT", "1", VOUT), ("C_OUT", "2", GND),
+            ]
+
+        # ---- 主控 / 传感器 / I2C ----
+        # 引脚名实测：STM32F103C8T6 是 VDD_1/2/3、VSS_1/2/3、VDDA/VSSA、PB6/PB7；
+        # SHT30 是 1=SDA 4=SCL 5=VDD 8=VSS
         for b in bom:
             ref = str(b.get("ref") or "")
             part = str(b.get("part") or "").upper()
-
-            if "555" in part:
-                # 实测：不同 555 符号的复位脚名不一致（C504549 写 RESET，C7593 写 RST），
-                # 所以按别名逐个试，别把名字写死
+            if "STM32" in part:
                 rules += [
-                    (ref, "VCC", VBAT), (ref, "GND", GND),
-                    (ref, "RST|RESET", VBAT),
-                    (ref, "CONT", GND), (ref, "OUT", OUT_A),
-                    (ref, "TRIG", TIMING), (ref, "THRES", TIMING), (ref, "DISCH", DISCH),
+                    (ref, "VDD_1", VCC3), (ref, "VDD_2", VCC3), (ref, "VDD_3", VCC3),
+                    (ref, "VDDA", VCC3),
+                    (ref, "VSS_1", GND), (ref, "VSS_2", GND), (ref, "VSS_3", GND),
+                    (ref, "VSSA", GND),
+                    (ref, "BOOT0", GND), (ref, "NRST", VCC3),
+                    (ref, "PB6", SCL), (ref, "PB7", SDA),
                 ]
-            elif "TP4056" in part:
-                rules += [
-                    (ref, "VCC", VBUS), (ref, "BAT", VBAT), (ref, "GND", GND),
-                    (ref, "PROG", PROG), (ref, "CE", VBUS), (ref, "TEMP", GND),
-                ]
-            elif ref == "BT1":
-                rules += [(ref, "1", VBAT), (ref, "2", GND)]
-            elif ref == "J1":
-                rules += [(ref, "VBUS", VBUS), (ref, "GND", GND),
-                          (ref, "CC1", CC1), (ref, "CC2", CC2)]
-            elif ref == "R_CC1":
-                rules += [(ref, "1", CC1), (ref, "2", GND)]
-            elif ref == "R_CC2":
-                rules += [(ref, "1", CC2), (ref, "2", GND)]
-            elif ref == "R1":
-                rules += [(ref, "1", VBAT), (ref, "2", DISCH)]
-            elif ref == "R2":
-                rules += [(ref, "1", DISCH), (ref, "2", TIMING)]
-            elif ref == "R3":
-                rules += [(ref, "1", OUT_A), (ref, "2", LED_A)]
-            elif ref == "R_PROG":
-                rules += [(ref, "1", PROG), (ref, "2", GND)]
-            elif ref == "C1":
-                rules += [(ref, "1", TIMING), (ref, "2", GND)]
-            elif ref.startswith("C"):
-                # 其余电容均为电源去耦：一端所在轨、一端地
-                rail = VBUS if ref == "C4" else VBAT
-                rules += [(ref, "1", rail), (ref, "2", GND)]
-            elif ref == "D1":
-                # 实测（NCD0805R1 / C84256）：引脚名是符号 "+" / "-"，不是字母，
-                # 名字匹配会退化，只能按引脚号定位：1=k 极、2=a 极
-                rules += [(ref, "#2", LED_A), (ref, "#1", GND)]
+            elif "SHT30" in part:
+                rules += [(ref, "SDA", SDA), (ref, "SCL", SCL),
+                          (ref, "VDD", VCC3), (ref, "VSS", GND)]
+        if "R_PU1" in refs:
+            rules += [("R_PU1", "1", SDA), ("R_PU1", "2", VCC3),
+                      ("R_PU2", "1", SCL), ("R_PU2", "2", VCC3)]
 
         return [{"ref": r, "pinName": p, "net": n} for (r, p, n) in rules]
 

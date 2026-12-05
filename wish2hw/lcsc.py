@@ -124,6 +124,12 @@ CAP_LCSC = {
     ("10nF", "0402"): ("C327415", 50.0),   # CC0402KRX7R9BB103P 50V
 }
 
+# 高耐压替身：同一 (值, 封装) 下耐压更高的件。基础库 0402/100nF 只有 16V，
+# 放到 12V 轨上过不了 2 倍降额（自举电容跨在 VIN 上），这时必须换 50V 件。
+CAP_LCSC_HV = {
+    ("100nF", "0402"): ("C110251", 50.0),  # 0402B104K500NT 100nF 50V X7R
+}
+
 # 有源件/连接器/磁性件：按器件名关键字匹配（顺序敏感，先匹配先返回）
 PART_LCSC: list[tuple[str, str, str]] = [
     ("NE555",       "C7593",   "NE555DR SOIC-8"),
@@ -183,12 +189,19 @@ def resolve(item: dict[str, Any]) -> dict[str, Any]:
 
     if "capacitor" in kind or part.upper().startswith("CAP"):
         hit = CAP_LCSC.get((value, pkg_n))
+        need = item.get("rated_v")
+        hv = CAP_LCSC_HV.get((value, pkg_n))
+        note = ""
+        # 耐压是硬约束：表内默认件耐压不够时，换同封装的高耐压件
+        if hit and need and hit[1] < need and hv and hv[1] >= need:
+            hit = hv
+            note = f"{value} {pkg_n}，需 ≥{need:g}V，选高耐压件 {hv[1]:g}V"
         if hit:
             out["lcsc"], rated = hit
             out["lcsc_via"] = "table"
-            out["lcsc_note"] = f"{value} {pkg_n}，耐压 {rated:g}V"
+            out["lcsc_note"] = note or f"{value} {pkg_n}，耐压 {rated:g}V"
         # 耐压是硬约束：低于所在轨电压的电容不能用
-        out["min_v"] = item.get("rated_v")
+        out["min_v"] = need
         return out
 
     if "led" in kind or "LED" in part.upper():
@@ -263,6 +276,8 @@ def verify() -> dict[str, Any]:
         expect.append({"lcsc": lcsc, "pn": pn, "kind": "pn", "expect": pn})
     for (val, pkg), (lcsc, _v) in CAP_LCSC.items():
         expect.append({"lcsc": lcsc, "pn": f"{val}/{pkg}", "kind": "val", "expect": val})
+    for (val, pkg), (lcsc, _v) in CAP_LCSC_HV.items():
+        expect.append({"lcsc": lcsc, "pn": f"{val}/{pkg}/HV", "kind": "val", "expect": val})
     for token, lcsc, note in PART_LCSC:
         expect.append({"lcsc": lcsc, "pn": token, "kind": "name", "expect": lcsc})
     for pkg, (lcsc, note) in LED_LCSC.items():
