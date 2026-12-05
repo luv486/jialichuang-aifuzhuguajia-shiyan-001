@@ -1259,6 +1259,50 @@ class LcedaBackend:
 
         return [{"ref": r, "pinName": p, "net": n} for (r, p, n) in rules]
 
+    @staticmethod
+    def _known_templates() -> list[tuple[str, str]]:
+        """已内置接线模板的器件 → 拓扑名。新人换器件时把这张表直接摊给他看。"""
+        return [
+            ("NE555 / LM555", "定时（呼吸灯）"),
+            ("TP4056", "锂电充电 + Type-C 受电"),
+            ("MT3608", "升压"),
+            ("MP1584", "非同步降压"),
+            ("AMS1117", "LDO 线性稳压"),
+            ("STM32 / SSD1306 / AHT20", "MCU + OLED + I2C 传感器"),
+        ]
+
+    @classmethod
+    def _rules_diagnosis(cls, bom: list[dict[str, Any]]) -> str:
+        """规则为空时的可执行诊断。
+
+        实测：只要 BOM 里没有模板认得的主芯片型号，`_net_rules` 返回 0 条，
+        元件照样放上去、线一条不画——新人看到的是一块"放置 10/10 全成功"却没接线的板。
+        这比直接报错更坑，所以这里在启动 EDA 之前就拒绝，并说清楚下一步能做什么。
+        """
+        parts = sorted({str(b.get("part") or b.get("value") or "").strip()
+                        for b in bom if (b.get("part") or b.get("value"))})
+        chips = [p for p in parts if any(
+            k in p.upper() for k in ("MP", "TPS", "SY", "LM", "AMS", "MT", "RT", "XL", "AP"))]
+        lines = [
+            "无法生成接线规则：没有一颗器件能匹配到内置的电源拓扑模板。",
+            f"这块板的器件：{'、'.join(parts[:8])}" + ("…" if len(parts) > 8 else ""),
+        ]
+        if chips:
+            lines.append(f"其中疑似电源芯片：{'、'.join(chips[:4])} —— 型号不在模板里。")
+        lines.append("已内置模板：" + "；".join(f"{k}（{v}）" for k, v in cls._known_templates()))
+        lines.append("三条可选的路：")
+        lines.append("  1) 换回模板内的型号（参数、封装、引脚名都已真机验证过，最稳）")
+        lines.append("  2) 为该型号补一段引脚映射：wish2hw/backends.py 的 _net_rules() 里按拓扑加一个 if 块，"
+                     "引脚名照器件库里的真实名字写（不同库符号同名芯片也可能写成 IN/VIN、RST/RESET）")
+        lines.append("  3) 先看选型与参数对不对：加 --backend mock，它会跑完整流水线但不碰原理图")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _unwired_refs(bom: list[dict[str, Any]], rules: list[dict[str, Any]]) -> list[str]:
+        """有规则但整颗器件没被覆盖的位号。换电感/二极管时最容易出现：板子能跑，但某颗件悬空。"""
+        covered = {str(r.get("ref") or "") for r in rules}
+        return sorted({str(b.get("ref") or "") for b in bom} - covered)
+
     def generate(self, spec: DesignSpec, bom: list[dict[str, Any]], out_dir: Path,
                  route_mode: str = "own", stub: int = 20) -> dict[str, Any]:
         """route_mode: 'own' 走自研网格对齐布线；'auto' 退回 EDA autoRouting（仅对照实验用）。"""
@@ -1270,6 +1314,11 @@ class LcedaBackend:
         out_dir.mkdir(parents=True, exist_ok=True)
         route_mode = "auto" if route_mode == "auto" else "own"
         import_stub = int(stub) - int(stub) % 5 or 20
+
+        net_rules = self._net_rules(bom)
+        if not net_rules:
+            raise BackendError(self._rules_diagnosis(bom))
+        unwired = self._unwired_refs(bom, net_rules)
 
         stamp = time.strftime("%Y%m%d_%H%M%S")
         friendly = f"wish2hw_{stamp}"
@@ -1304,7 +1353,7 @@ class LcedaBackend:
             # 接线走「网表注入 + 自研网格对齐布线」：先注入 位号+引脚名 -> 网络名 定住网络归属，
             # 再读回每个引脚的绝对坐标，由 wish2hw/router.js 算正交折线并逐网络写回。
             # routeMode='auto' 时退回 EDA 的 autoRouting（只用于对照实验）。
-            "netRules": self._net_rules(bom),
+            "netRules": net_rules,
             "routeMode": route_mode,
             # 原理图网格 5 单位（0.05in）；A4 横向约 1169×826
             "grid": 5,
@@ -1394,6 +1443,7 @@ class LcedaBackend:
             "wires_by_net": result.get("wiresByNet") or {},
             "wire_nets": result.get("wireNets") or [],
             "rule_nets": result.get("ruleNets") or [],
+            "unwired_refs": unwired,
             "net_rules_applied": result.get("netRulesApplied"),
             "net_rules_missed": result.get("netRulesMissed") or [],
             "route_mode": result.get("routeMode") or route_mode,

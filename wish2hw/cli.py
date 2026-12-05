@@ -303,8 +303,15 @@ def main(argv: list[str] | None = None) -> int:
                             print(f"  自动改图：未执行（{d.get('auto_fix_reason')}）")
                     else:
                         print(f"原理图 DRC 返回：{d}")
+        if artifacts and artifacts.get("unwired_refs"):
+            print(f"  ! 有 {len(artifacts['unwired_refs'])} 颗器件没有任何网络规则，"
+                  f"会悬空在原理图上：{', '.join(artifacts['unwired_refs'])}")
         if backend_note:
-            print(f"后端提示：{backend_note}")
+            # 诊断类提示是多行的（换器件时给三条出路），逐行缩进才看得清
+            first, *rest = str(backend_note).splitlines()
+            print(f"后端提示：{first}")
+            for line in rest:
+                print(f"  {line}")
 
     return 0 if summary["errors"] == 0 else 1
 
