@@ -116,6 +116,37 @@ python -m wish2hw "12V输入，3.3V/500mA稳压输出" --backend lceda \
 - 产物目录落 `bom_effective.json`（实际生效 BOM，去掉内部标记）和 `bom_override.json`
   （变更摘要），同一文件重跑结果一致，便于复现与审计。
 
+## 增量改版（G14：只重算受影响子图）
+
+已有工程改一句话，不必整板重画。用 `--revise-from` 指向上一次的产物目录：
+
+```bash
+# 1) 基线：记录工程 UUID 与选型快照
+python -m wish2hw "12V输入，3.3V/500mA稳压输出" --backend lceda --out out/base
+
+# 2) 改输出电压：只换 R_FB2，原位放回，只复核 FB 网络
+python -m wish2hw "12V输入，5V/500mA稳压输出" --backend lceda \
+  --out out/rev --revise-from out/base
+```
+
+真机结果（EDA v4.1.126）：复用 **7/10** 个元件，只改 `R_FB2`（33k→20k、
+C25765），新件放回原坐标 `(750,180)`；重开工程复核 **26/26** 引脚网络全对，
+其余元件、导线、符号一个没动。
+
+规则与边界：
+
+- 节点是位号、边是**非公共网络**（FB/SW/BST 等）。GND/VIN/VOUT 只记录、不扩散，
+  否则改一颗输出电容就会把整板拖成"全量重算"。
+- 上一版 `DesignSpec.constraints` 是锁定约束载体：锁定的字段或位号与新需求冲突时
+  直接拒绝；外部 BOM 指定的立创编号在合并时原样保留。
+- 板型/功能集合变化（降压改升压）属于结构变化，拒绝增量并提示整板重建。
+- 产物 `revision_plan.json`（差分、子图、复用率）和 `revision_report.json`
+  （真机替换与复核结果）。
+
+```bash
+python tests/test_revise.py   # 30 项单测：差分/闭包/冲突/编号保留/结构变化拒绝
+```
+
 ## 架构
 
 ```
@@ -291,14 +322,16 @@ python -m wish2hw --verify-lcsc
 ## 目录结构
 
 ```
-wish2hw/          # 主包：parser/spec/design/lcsc/bomfile/router.js/rules_infer.js/verify/backends/cli
+wish2hw/          # 主包：parser/spec/design/lcsc/bomfile/revise/router.js/rules_infer.js/verify/backends/cli
   router.js       # 自研网格对齐布线器（纯函数，EDA 模板内联 + node 单测共用）
   rules_infer.js  # 规则推断层：模板外的电源芯片按引脚签名/库拓扑字段推断接线（纯函数）
   bomfile.py      # 外部 BOM 覆盖：按位号换料（patch）/ 整份替换（replace），编号锁定
+  revise.py       # 增量改版：需求差分 + 锁定约束 + 非公共网络子图闭包
 tests/cases/      # 3 个案例定义（JSON，run_cases.py 只扫这里）
 tests/bom_tps54302.json      # 换料示例（不放在 cases/，避免被案例扫描误读）
 tests/run_cases.py
 tests/test_bomfile.py        # 外部 BOM 单测（python，不启动 EDA）
+tests/test_revise.py         # 增量改版单测（python，不启动 EDA）
 tests/test_router.mjs        # 布线器几何单测（node，不启动 EDA）
 tests/test_rules_infer.mjs   # 规则推断单测（node，喂真实引脚名，不启动 EDA）
 docs/目标验收表.md

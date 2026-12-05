@@ -338,6 +338,30 @@ class MockBackend:
             "note": "mock 后端产物仅用于验证数据链路，不可直接投产。",
         }
 
+    def revise_existing(self, project_uuid: str | None, bom: list[dict[str, Any]],
+                        out_dir: Path, revision: dict[str, Any],
+                        repair: bool = True) -> dict[str, Any]:
+        """Mock 的增量改版：只产出变更报告，证明数据链路正确。"""
+        out_dir = Path(out_dir).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        sub = revision.get("subgraph") or {}
+        report = {
+            "backend": "mock",
+            "simulated": True,
+            "kind": "revision",
+            "verdict": revision.get("verdict"),
+            "project_uuid": project_uuid,
+            "changed_refs": sub.get("changed_refs") or [],
+            "reused_refs": sub.get("preserved_refs") or [],
+            "affected_refs": sub.get("affected_refs") or [],
+            "affected_nets": sub.get("affected_nets") or [],
+            "reuse_ratio": sub.get("reuse_ratio"),
+            "note": "mock 后端只验证增量规划与产物，未在真实工程上改图。",
+        }
+        (out_dir / "revision_report.json").write_text(
+            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        return report
+
     @staticmethod
     def _board_svg(spec: DesignSpec, parts: int) -> str:
         w, h = 90, 60
@@ -549,6 +573,127 @@ try {
 out.stage = 'done';
 return out;
 """
+
+# ---------------------------------------------------------------------------
+# 增量改版（G14）：在已有工程上只替换变化元件、只重建受影响网络。
+# 复用「修已有工程」模板的全部复核/自愈实现，只在读网表之前插入一个替换阶段，
+# 并把自愈限制在 affectedNets 之内——否则改一个 FB 电阻会把整板都重画一遍。
+# ---------------------------------------------------------------------------
+_REVISE_STEP0_JS = r"""
+// ---- 0) 增量改版：只替换变化元件，未变的元件/导线/符号一律不碰 ----
+out.stage = 'replaceComponents';
+const kitRefreshGlobal = async () => {
+  try { await eda.sch_Document.save(); } catch (e) {}
+  try { await eda.sch_Document.waitForAllDocsConsistent(); } catch (e) {}
+  await sleep(600);
+};
+const rev = CFG.revision || {};
+const changedRefs = (rev.changedRefs || []).filter((r) => (rev.removedRefs || []).indexOf(r) < 0);
+const removedRefs = rev.removedRefs || [];
+const affectedNets = {};
+for (const n of (rev.affectedNets || [])) affectedNets[n] = 1;
+out.replaced = [];
+out.replaceErrors = [];
+out.replaceMissed = [];
+let libUuid = null;
+try { libUuid = await eda.lib_LibrariesList.getSystemLibraryUuid(); }
+catch (e) { out.libErr = errStr(e); }
+
+// 读已有元件：designator -> primitiveId + 原坐标。位号在生成时已固定（G23），可直接对。
+const oldComp = {};
+try {
+  const elsRaw = peelVal(await eda.sch_Document.getElementsInRegion(Object.assign({}, base, {
+    region: { minX: 10, minY: 10, maxX: PW - 10, maxY: PH - 10 },
+  })));
+  const els = Array.isArray(elsRaw) ? elsRaw : ((elsRaw && (elsRaw.elements || elsRaw.items)) || []);
+  for (const e of els) {
+    if (!/Component/i.test(String(e.type || e.kind || ''))) continue;
+    const id = e.primitiveId || e.id;
+    if (!id) continue;
+    try {
+      const det = peelVal(await eda.sch_SourcePrimitiveComponent.get(
+        Object.assign({}, base, { primitiveId: id })));
+      const dg = (det && det.designator) || e.designator || null;
+      if (!dg) continue;
+      oldComp[dg] = { id: id,
+        x: (det && det.x !== undefined) ? det.x : e.x,
+        y: (det && det.y !== undefined) ? det.y : e.y };
+    } catch (e2) { out.replaceErrors.push('读元件 ' + (e.designator || id) + ' 失败：' + errStr(e2)); }
+  }
+} catch (e) { out.replaceErrors.push('读元件列表失败：' + errStr(e)); }
+
+// 器件定位的精简版：编号 > 料号 > 值+封装。增量只动一两个件，不必复制主模板全套模糊兜底。
+const findDev = async (d) => {
+  if (d.lcsc) {
+    try {
+      const rr = peelVal(await eda.lib_Device.getByLcscIds([d.lcsc], libUuid, true));
+      const a = Array.isArray(rr) ? rr : ((rr && (rr.list || rr.devices)) || []);
+      if (a.length) return a[0];
+    } catch (e) {}
+  }
+  if (d.pin) {
+    try {
+      const rr = peelVal(await eda.lib_Device.search(d.pin, libUuid, undefined, undefined, 10, 1));
+      const a = Array.isArray(rr) ? rr : ((rr && (rr.list || rr.devices)) || []);
+      const hit = a.find((x) => String(x.name || '').toUpperCase() === String(d.pin).toUpperCase());
+      if (hit) return hit;
+    } catch (e) {}
+  }
+  if (d.value) {
+    try {
+      const rr = peelVal(await eda.lib_Device.search(String(d.value), libUuid, undefined, undefined, 30, 1));
+      const a = Array.isArray(rr) ? rr : ((rr && (rr.list || rr.devices)) || []);
+      const norm = (s) => String(s || '').toUpperCase().replace(/\s/g, '');
+      const hit = a.find((x) => norm((x.otherProperty || {})['Value']) === norm(d.value));
+      if (hit) return hit;
+    } catch (e) {}
+  }
+  return null;
+};
+
+// 先删旧件（含被移除的位号），再在原坐标放回新件——布局保持不变。
+for (const ref of changedRefs.concat(removedRefs)) {
+  const c = oldComp[ref];
+  if (!c) { out.replaceMissed.push(ref); continue; }
+  try {
+    await eda.sch_PrimitiveComponent.delete([c.id]);
+    out.replaced.push({ ref: ref, action: 'deleted' });
+  } catch (e) { out.replaceErrors.push('删除 ' + ref + ' 失败：' + errStr(e)); }
+}
+const newByRef = {};
+for (const d of (CFG.devices || [])) newByRef[d.ref] = d;
+for (const ref of changedRefs) {
+  const d = newByRef[ref], c = oldComp[ref];
+  if (!d || !c) continue;
+  const dev = await findDev(d);
+  if (!dev) { out.replaceErrors.push('库里找不到新器件：' + ref + '/' + (d.value || d.lcsc)); continue; }
+  try {
+    const r = await eda.sch_SourcePrimitiveComponent.add(Object.assign({}, base, {
+      libraryUuid: dev.libraryUuid || libUuid, name: dev.name,
+      x: c.x, y: c.y, designator: ref,
+    }));
+    const v = (r && r.value) || {};
+    out.replaced.push({ ref: ref, action: 'placed', ok: !!v.primitiveId,
+      device: dev.name, lcsc: d.lcsc, x: c.x, y: c.y });
+  } catch (e) { out.replaceErrors.push('放置 ' + ref + ' 失败：' + errStr(e)); }
+}
+if (out.replaced.length) out.steps.push('replaceComponents');
+await kitRefreshGlobal();
+
+"""
+
+_REVISE_ONLY_JS = (_REPAIR_ONLY_JS
+    .replace("// ---- 1) 读网表：位号 -> {引脚号: {名, 网}} ----",
+             _REVISE_STEP0_JS + "\n// ---- 1) 读网表：位号 -> {引脚号: {名, 网}} ----")
+    # kitRefresh 在步骤 4 才定义，替换阶段先用同名全局函数（下面补定义）
+    .replace("out.stage = 'readNetlist';", "out.stage = 'readNetlist';")
+    .replace("  if (pc.items.length && CFG.repair !== false) {",
+             "  const localItems = pc.items.filter((it) => "
+             "affectedNets[it.expect] || (it.actual && affectedNets[it.actual]));\n"
+             "  out.localPinCount = localItems.length;\n"
+             "  if (localItems.length && CFG.repair !== false) {")
+    .replace("      const rr = await kit2.repair(pc, 2);",
+             "      const rr = await kit2.repair(Object.assign({}, pc, { items: localItems }), 2);"))
 
 _JS_TEMPLATE = r"""const CFG = %CONFIG%;
 
@@ -1877,6 +2022,83 @@ class LcedaBackend:
             "persist": result.get("persist"),
         }
         (out_dir / "repair_report.json").write_text(
+            json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+        return out
+
+    def revise_existing(self, project_uuid: str | None, bom: list[dict[str, Any]],
+                        out_dir: Path, revision: dict[str, Any],
+                        repair: bool = True) -> dict[str, Any]:
+        """在**已有工程**上做增量改版：只换变化的元件、只重建受影响网络。
+
+        未变的元件、导线、网络符号都不碰——这是 G14 与"整板重建"的本质区别。
+        元件按原坐标放回（布局锁定），因此改版不会打乱用户已经调好的位置。
+        """
+        ok, msg = self.available()
+        if not ok:
+            raise BackendError(msg)
+        if not project_uuid:
+            raise BackendError("增量改版需要 --revise-from 基线目录里的 eda_project.json（工程 UUID）")
+        sub = revision.get("subgraph") or {}
+        if revision.get("verdict") != "incremental":
+            raise BackendError(f"非增量计划（{revision.get('verdict')}）不能在已有工程上执行")
+
+        net_rules = self._net_rules(bom)
+        if not net_rules:
+            raise BackendError(self._rules_diagnosis(bom))
+        devices = [
+            {"ref": b["ref"], "key": self._search_key(b), "pkg": b.get("package"),
+             "lcsc": b.get("lcsc"), "pin": b.get("lcsc_pn"),
+             "value": b.get("value"), "minV": b.get("min_v")}
+            for b in bom if str(b.get("ref") or "") in set(sub.get("changed_refs") or [])
+        ]
+        cfg = {
+            "projectId": project_uuid,
+            "netRules": net_rules,
+            "repair": bool(repair),
+            "grid": 5,
+            "page": {"w": 1169, "h": 826},
+            "revision": {
+                "changedRefs": sub.get("changed_refs") or [],
+                "removedRefs": sub.get("removed_refs") or [],
+                "affectedNets": sub.get("affected_nets") or [],
+            },
+            "devices": devices,
+        }
+        code = (_REVISE_ONLY_JS
+                .replace("%CONFIG%", json.dumps(cfg, ensure_ascii=False))
+                .replace("%ROUTER%", _ROUTER_JS)
+                .replace("%REPAIR%", _REPAIR_JS))
+
+        sid = self.open_session(headless=True)
+        try:
+            time.sleep(3)
+            result = self.invoke(sid, code, timeout=240)
+        finally:
+            self.close_session(sid)
+
+        if result.get("error"):
+            raise BackendError(f"增量改版失败（stage={result.get('stage')}）：{result['error']}")
+
+        out_dir = Path(out_dir).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        pc = result.get("pinCheck") or {}
+        rp = result.get("repair") or {}
+        out = {
+            "backend": "lceda",
+            "kind": "revision",
+            "verdict": revision.get("verdict"),
+            "project_uuid": project_uuid,
+            "steps": result.get("steps"),
+            "replaced": result.get("replaced") or [],
+            "replace_errors": result.get("replaceErrors") or [],
+            "replace_missed": result.get("replaceMissed") or [],
+            "local_pin_count": result.get("localPinCount"),
+            "pin_check": pc,
+            "repair": rp or None,
+            "reuse_ratio": sub.get("reuse_ratio"),
+            "persist": result.get("persist"),
+        }
+        (out_dir / "revision_report.json").write_text(
             json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
         return out
 

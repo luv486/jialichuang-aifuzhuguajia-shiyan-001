@@ -18,6 +18,8 @@ from .backends import BackendError, LcedaBackend, MockBackend
 from .bomfile import BomFileError, apply_bom_file, finalize_bom, load_bom_file
 from .design import bom_total_cost, build_bom, make_plan
 from .parser import parse_wish
+from .revise import (ReviseError, affected_rules, apply_revision,
+                     load_baseline, plan_revision)
 from .verify import run_checks
 
 
@@ -85,6 +87,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="只做复核与自愈，不新建工程、不动元件（需要 --project 与需求文本）")
     ap.add_argument("--bom", metavar="FILE.json",
                     help="外部 BOM 覆盖文件：按位号换料（patch）或整份替换（replace），让换料可复现")
+    ap.add_argument("--revise-from", metavar="DIR",
+                    help="增量改版：以该目录的上次产物为基线，只重算受影响子图（G14）")
     args = ap.parse_args(argv)
 
     if args.probe:
@@ -119,6 +123,28 @@ def main(argv: list[str] | None = None) -> int:
             print(f"BOM 文件错误：{exc}")
             return 2
 
+    # 增量改版：读基线 -> 差分 -> 只替换受影响行。必须在校验与后端之前，
+    # 保证后续所有环节看到的都是"合并后"的 BOM，而不是整板重算的结果。
+    revision: dict[str, Any] | None = None
+    baseline: dict[str, Any] | None = None
+    if args.revise_from:
+        try:
+            baseline = load_baseline(args.revise_from)
+            if Path(baseline["out_dir"]).resolve() == Path(args.out).resolve():
+                raise ReviseError("--out 不能与 --revise-from 相同，会覆盖基线快照")
+            revision = plan_revision(baseline, spec, bom)
+        except ReviseError as exc:
+            print(f"增量改版无法进行：{exc}")
+            return 2
+        if revision["verdict"] in ("conflict", "full_rebuild"):
+            print(f"增量改版被拒绝（{revision['verdict']}）：")
+            for n in revision["notes"]:
+                print(f"  - {n}")
+            print("如需继续，请去掉 --revise-from 整板重建。")
+            return 2
+        bom = apply_revision(baseline["bom"], bom, revision)
+        revision["local_rules"] = affected_rules(bom, revision)
+
     plan = make_plan(spec)
     report = run_checks(spec, bom)
 
@@ -135,6 +161,9 @@ def main(argv: list[str] | None = None) -> int:
     if bom_note:
         (out / "bom_override.json").write_text(
             json.dumps(bom_note, ensure_ascii=False, indent=2), encoding="utf-8")
+    if revision:
+        (out / "revision_plan.json").write_text(
+            json.dumps(revision, ensure_ascii=False, indent=2), encoding="utf-8")
 
     backend = MockBackend() if args.backend == "mock" else LcedaBackend()
     artifacts = None
@@ -150,6 +179,14 @@ def main(argv: list[str] | None = None) -> int:
                 raise BackendError("--repair-only 只对 --backend lceda 有效")
             artifacts = backend.repair_existing(args.project, bom, out,
                                                 repair=not args.no_repair)
+        elif revision and revision["verdict"] == "incremental":
+            if args.backend == "lceda" and not baseline.get("project_uuid"):
+                backend_note = ("基线目录没有 eda_project.json，无法在已有工程上执行改版；"
+                                "已生成数据层改版计划，可用整板重建代替")
+            else:
+                artifacts = backend.revise_existing(
+                    (baseline or {}).get("project_uuid"), bom, out, revision,
+                    repair=not args.no_repair)
         else:
             artifacts = backend.generate(spec, bom, out,
                                          route_mode=args.route_mode, stub=args.stub,
@@ -168,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
         "lcsc_coverage": cov,
         "checks": report,
         "bom_override": bom_note,
+        "revision": revision,
         "artifacts": artifacts,
         "backend_note": backend_note,
         "out_dir": str(out.resolve()),
@@ -195,6 +233,18 @@ def main(argv: list[str] | None = None) -> int:
               f"输入={spec.power.input_voltage_v}V 输出={spec.power.output_voltage_v or '—'}V "
               f"置信度={spec.confidence}")
         print(f"选型：{len(bom)} 项，BOM 估算 ¥{bom_total_cost(bom):.2f}")
+        if revision:
+            sub = revision["subgraph"]
+            print(f"增量改版：{revision['verdict']} · 复用 {sub['reuse_refs']}/{sub['reuse_total']} "
+                  f"个元件（{sub['reuse_ratio']:.0%}）· 只重算 {len(sub['changed_refs'])} 处选型")
+            chg = ", ".join(sub["changed_refs"]) or "无"
+            add = f"；新增 {', '.join(sub['added_refs'])}" if sub["added_refs"] else ""
+            rem = f"；移除 {', '.join(sub['removed_refs'])}" if sub["removed_refs"] else ""
+            print(f"  变更位号：{chg}{add}{rem}")
+            print(f"  受影响子图：{', '.join(sub['affected_refs']) or '无'} · "
+                  f"网络 {', '.join(sub['affected_nets']) or '无'}")
+            for n in revision["notes"][:3]:
+                print(f"  - {n}")
         if bom_note:
             print(f"外部 BOM：{bom_note['mode']} 模式"
                   + (f"（{bom_note['note']}）" if bom_note["note"] else ""))
@@ -214,7 +264,12 @@ def main(argv: list[str] | None = None) -> int:
         for c in report["checks"]:
             if not c["passed"]:
                 print(f"  - [{c['level']}] {c['rule']}: {c['detail']}")
-        print(f"产物：{out.resolve()}（spec.json / bom.csv / checks.json / plan.md / bom_effective.json）")
+        products = "spec.json / bom.csv / checks.json / plan.md / bom_effective.json"
+        if revision:
+            products += " / revision_plan.json"
+        if artifacts and (artifacts.get("backend") == "lceda" or artifacts.get("simulated")):
+            products += " / revision_report.json" if revision else ""
+        print(f"产物：{out.resolve()}（{products}）")
         if artifacts and args.repair_only:
             # 修已有工程的报告：只有复核与自愈，没有放置/布线那些步骤
             pc = artifacts.get("pin_check") or {}
